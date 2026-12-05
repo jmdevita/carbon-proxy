@@ -625,6 +625,13 @@ async function refreshAll() {
   await refreshData();
 }
 
+// The stored admin key, without prompting. Background loads (the 30s poll)
+// use this so a page without a key shows a locked state instead of a prompt.
+function storedOffsetKey() {
+  const key = localStorage.getItem('offset_api_key');
+  return key ? key.trim() : null;
+}
+
 function getOffsetKey() {
   let key = localStorage.getItem('offset_api_key');
   if (!key) {
@@ -742,8 +749,12 @@ async function loadApiKeys() {
   if (_renamingKeyId != null) return;
   const showRevoked = document.getElementById('apiKeyShowRevoked').checked;
   const grid = document.getElementById('apiKeysGrid');
+  const key = storedOffsetKey();
+  if (!key) { renderKeysLocked(grid); return; }
   try {
-    const r = await fetch('/carbon/api_keys?include_revoked=' + showRevoked);
+    const r = await adminFetch('/carbon/api_keys?include_revoked=' + showRevoked, key, 'GET');
+    if (r.status === 401 || r.status === 403) { renderKeysLocked(grid); return; }
+    if (!r.ok) throw new Error('list failed');
     const keys = await r.json();
     if (!keys.length) {
       grid.innerHTML = '<div class="keys-empty">No keys yet. Click "New Key" to create one.</div>';
@@ -774,6 +785,18 @@ async function loadApiKeys() {
   } catch (e) {
     grid.innerHTML = '<div class="keys-empty" style="color:var(--red);">Failed to load API keys.</div>';
   }
+}
+
+// Listing keys needs the admin key. Ask for it only when the user clicks.
+function renderKeysLocked(grid) {
+  _apiKeyLabelsById = {};
+  _apiKeyById = {};
+  grid.innerHTML = `<div class="keys-empty">Enter the admin key to view API keys.
+    <div style="margin-top:8px;"><button class="btn" style="font-size:0.72rem;padding:4px 10px;" onclick="unlockApiKeys()">Unlock</button></div></div>`;
+}
+
+function unlockApiKeys() {
+  if (getOffsetKey()) loadApiKeys();
 }
 
 function renderKeyCard(k) {
@@ -843,7 +866,9 @@ async function loadKeyStats(keyId) {
   if (!drill) return;
   drill.innerHTML = '<div class="keys-empty" style="padding:14px;">Loading...</div>';
   try {
-    const r = await fetch(`/carbon/api_keys/${keyId}/stats?range=7d`);
+    const key = storedOffsetKey();
+    if (!key) throw new Error('no admin key');
+    const r = await adminFetch(`/carbon/api_keys/${keyId}/stats?range=7d`, key, 'GET');
     if (!r.ok) throw new Error('stats fetch failed');
     const s = await r.json();
     const t = s.totals || {};
@@ -882,6 +907,7 @@ async function loadKeyStats(keyId) {
     drill.innerHTML = `
       <div class="drilldown-actions">
         <button class="btn" style="font-size:0.7rem;padding:3px 10px;" onclick="event.stopPropagation();startRename(${keyId})">Rename</button>
+        <button class="btn" style="font-size:0.7rem;padding:3px 10px;" onclick="event.stopPropagation();regenerateApiKey(${keyId})">Regenerate</button>
         <button class="btn btn-danger" style="font-size:0.7rem;padding:3px 10px;" onclick="event.stopPropagation();revokeApiKey(${keyId})">Revoke</button>
       </div>
       <div class="drilldown-grid">
@@ -1168,6 +1194,35 @@ async function revokeApiKey(id) {
     loadApiKeys();
   } catch (e) {
     alert('Network error revoking key.');
+  }
+}
+
+async function regenerateApiKey(id) {
+  const label = _apiKeyLabelsById[id] || 'this key';
+  if (!confirm(`Regenerate API key "${label}"?\n\nYou get a new token. The current token stops working at the Cloudflare edge within ~60 seconds, so update every client that uses it.`)) return;
+  const key = getOffsetKey();
+  if (!key) return;
+
+  try {
+    const r = await adminFetch(`/carbon/api_keys/${id}/regenerate`, key, 'POST');
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      alert(d.detail || 'Failed to regenerate key.');
+      return;
+    }
+    // Reuse the create modal's reveal step: same one-time token + snippets.
+    document.getElementById('createKeyForm').style.display = 'none';
+    document.getElementById('createKeyReveal').style.display = '';
+    document.getElementById('createKeyTitle').textContent = `New token for "${d.label}"`;
+    document.getElementById('createKeyToken').textContent = d.token;
+    _newKeyToken = d.token;
+    _newKeyLabel = d.label;
+    document.getElementById('createKeyModal').classList.add('active');
+    await fetchClientConfig();
+    renderSnippet(_activeSnippet);
+    if (d.kv_warning) alert('Token regenerated, but: ' + d.kv_warning);
+  } catch (e) {
+    alert('Network error regenerating key.');
   }
 }
 

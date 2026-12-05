@@ -12,6 +12,9 @@ Failure model:
 - POST: local INSERT, then KV PUT. If KV fails, local row is deleted -> 502.
 - DELETE: local revoke (soft), then KV DELETE. KV failure leaves drift for the
   reconciler to clean up next tick; the local row stays revoked.
+- POST /{id}/regenerate: KV PUT of the new hash, then local UPDATE, then KV
+  DELETE of the old hash. A KV PUT failure changes nothing -> 502; a failed
+  old-hash delete is left to the reconciler.
 - Reconciler: periodically ensures every active local hash is in KV and every
   revoked local hash is absent. Drift is logged.
 """
@@ -50,6 +53,22 @@ def _hash_token(plaintext: str) -> str:
     return hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
 
 
+def _new_token() -> tuple[str, str]:
+    """A fresh (plaintext, hash) pair.
+
+    Token format: ckp_ + 32 url-safe bytes (~43 chars). Recognizable prefix
+    so leaked tokens are scannable in logs / secret scanners.
+    """
+    plaintext = "ckp_" + secrets.token_urlsafe(32)
+    return plaintext, _hash_token(plaintext)
+
+
+_KV_NOT_CONFIGURED = (
+    "Cloudflare KV is not configured. Set CLOUDFLARE_API_TOKEN, "
+    "CLOUDFLARE_ACCOUNT_ID, and KV_NAMESPACE_ID."
+)
+
+
 def _check_auth(request: Request):
     require_admin(request, "API key management")
 
@@ -77,7 +96,8 @@ async def client_config():
 
 
 @router.get("")
-async def list_keys(include_revoked: bool = False):
+async def list_keys(request: Request, include_revoked: bool = False):
+    _check_auth(request)
     rows = await asyncio.to_thread(db.api_key_list, include_revoked)
     return [_public_row(r) for r in rows]
 
@@ -98,16 +118,9 @@ async def create_key(
         raise HTTPException(400, "Label is required.")
 
     if not kv_is_configured():
-        raise HTTPException(
-            503,
-            "Cloudflare KV is not configured. Set CLOUDFLARE_API_TOKEN, "
-            "CLOUDFLARE_ACCOUNT_ID, and KV_NAMESPACE_ID.",
-        )
+        raise HTTPException(503, _KV_NOT_CONFIGURED)
 
-    # Token format: ckp_ + 32 url-safe bytes (~43 chars). Recognizable prefix
-    # so leaked tokens are scannable in logs / secret scanners.
-    plaintext = "ckp_" + secrets.token_urlsafe(32)
-    key_hash = _hash_token(plaintext)
+    plaintext, key_hash = _new_token()
 
     async with _reconcile_lock:
         key_id = await asyncio.to_thread(
@@ -121,7 +134,7 @@ async def create_key(
         except Exception as e:
             await asyncio.to_thread(db.api_key_delete_local, key_hash)
             logger.error("KV write failed during create, rolled back local row: %s", e)
-            raise HTTPException(502, f"Failed to sync key to Cloudflare KV: {e}")
+            raise HTTPException(502, "Failed to sync key to Cloudflare KV. See the server log.")
 
     row = await asyncio.to_thread(db.api_key_get, key_id)
     logger.info("API key created: id=%d label=%s", key_id, label)
@@ -134,13 +147,14 @@ async def create_key(
 
 
 @router.get("/{key_id}/stats")
-async def key_stats(key_id: int, range: str = "7d"):
+async def key_stats(key_id: int, request: Request, range: str = "7d"):
     """Per-key rollup powering the card sparkline + drill-down.
 
     `range` is currently advisory -- we always compute a 7-day window because
     the sparkline expects exactly 7 daily buckets. Kept as a query param so
     we can extend to 30d/90d later without breaking the URL shape.
     """
+    _check_auth(request)
     row = await asyncio.to_thread(db.api_key_get, key_id)
     if not row:
         raise HTTPException(404, "API key not found.")
@@ -149,6 +163,68 @@ async def key_stats(key_id: int, range: str = "7d"):
     since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     stats = await asyncio.to_thread(db.api_key_stats, row["label"], since)
     return stats
+
+
+@router.post("/{key_id}/regenerate")
+async def regenerate_key(key_id: int, request: Request):
+    """Issue a new token for an existing key. The old token stops working.
+
+    The id, label, notes and usage history stay. The new hash goes into KV
+    before the local row points at it, so a failed KV write leaves the old
+    token working rather than the key with no working token at all.
+    """
+    _check_auth(request)
+    if not kv_is_configured():
+        raise HTTPException(503, _KV_NOT_CONFIGURED)
+
+    plaintext, new_hash = _new_token()
+    kv_warning = None
+    async with _reconcile_lock:
+        # Read inside the lock: revoke and rename hold it too, so the row
+        # cannot change between this check and the update below.
+        before = await asyncio.to_thread(db.api_key_get, key_id)
+        if not before:
+            raise HTTPException(404, "API key not found.")
+        if before.get("revoked_at"):
+            raise HTTPException(409, "Revoked keys cannot be regenerated.")
+        label = before["label"]
+
+        try:
+            await cloudflare_kv.put(new_hash, label, metadata={"label": label})
+        except Exception as e:
+            logger.error("KV write failed during regenerate for id=%d: %s", key_id, e)
+            raise HTTPException(502, "Failed to sync key to Cloudflare KV. See the server log.")
+
+        try:
+            row = await asyncio.to_thread(db.api_key_replace_hash, key_id, new_hash)
+        except Exception as e:
+            logger.error("Local hash update failed during regenerate for id=%d: %s", key_id, e)
+            row = None
+        if row is None:
+            # Never leave a working token that no local row knows about.
+            try:
+                await cloudflare_kv.delete(new_hash)
+            except Exception as e:
+                logger.warning("KV cleanup failed for id=%d (reconciler will retry): %s", key_id, e)
+            raise HTTPException(500, "Failed to save the new token. The old token still works.")
+
+        try:
+            await cloudflare_kv.delete(before["key_hash"])
+        except Exception as e:
+            # The origin already rejects the old token (its hash is no longer
+            # in the table), and the reconciler deletes KV orphans next tick.
+            kv_warning = "KV delete of the old token failed. Reconciler will retry."
+            logger.warning("KV delete of old hash failed for id=%d: %s", key_id, e)
+
+    logger.info("API key regenerated: id=%d label=%s", key_id, label)
+    out = {
+        **_public_row(row),
+        "token": plaintext,
+        "warning": "Save this token now -- it will not be shown again.",
+    }
+    if kv_warning:
+        out["kv_warning"] = kv_warning
+    return out
 
 
 @router.patch("/{key_id}")
@@ -216,7 +292,7 @@ async def revoke_key(key_id: int, request: Request):
                 # Reconciler will retry. Don't fail the request -- local row is
                 # already revoked, so identify()/lookup will reject it on direct
                 # origin hits even if KV still has it briefly.
-                kv_warning = f"KV delete failed: {e}. Reconciler will retry."
+                kv_warning = "KV delete failed. Reconciler will retry."
                 logger.warning("KV delete failed for id=%d: %s", key_id, e)
 
     logger.info("API key revoked: id=%d label=%s", key_id, before["label"])

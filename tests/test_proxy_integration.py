@@ -165,6 +165,21 @@ def test_admin_endpoints_reject_wrong_key(stack):
     assert resp.status_code == 401
 
 
+def test_key_reads_require_admin(stack):
+    for path in ("/carbon/api_keys", "/carbon/api_keys/1/stats"):
+        assert httpx.get(stack.proxy + path).status_code == 401
+    assert httpx.get(stack.proxy + "/carbon/api_keys", headers=ADMIN).status_code == 200
+    # The dashboard's snippet config stays public.
+    assert httpx.get(stack.proxy + "/carbon/api_keys/_client_config").status_code == 200
+
+
+def test_regenerate_requires_admin_and_kv(stack):
+    assert httpx.post(stack.proxy + "/carbon/api_keys/1/regenerate").status_code == 401
+    # The test stack has no Cloudflare KV configured.
+    resp = httpx.post(stack.proxy + "/carbon/api_keys/1/regenerate", headers=ADMIN)
+    assert resp.status_code == 503
+
+
 def test_worker_validated_request_stamps_last_used(stack):
     _post(stack, "/v1/chat/completions", {"model": "m"}, headers={"x-carbon-source": "orig"})
     assert stack.query("SELECT last_used_at IS NOT NULL FROM api_keys WHERE label = 'orig'") == [(1,)]

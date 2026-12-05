@@ -232,3 +232,98 @@ def test_cnaught_definite_rejection_clears_the_attempt(cnaught):
     cnaught.post_behaviour = "ok"
     asyncio.run(offsets.purchase_cnaught(1000))
     assert cnaught.posts[0][0] != cnaught.posts[1][0]  # a rejected key is never reused
+
+
+# --- API key regeneration ---------------------------------------------------
+
+@pytest.fixture
+def keys_client(fresh_db, monkeypatch):
+    """The api_keys router on a bare app, with an in-memory fake KV."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api import api_keys
+    from integrations import cloudflare_kv
+
+    kv: dict[str, str] = {}
+    fail: set[str] = set()
+
+    async def put(key, value, metadata=None):
+        if "put" in fail:
+            raise RuntimeError("kv put down")
+        kv[key] = value
+
+    async def delete(key):
+        if "delete" in fail:
+            raise RuntimeError("kv delete down")
+        kv.pop(key, None)
+
+    monkeypatch.setattr(api_keys, "kv_is_configured", lambda: True)
+    monkeypatch.setattr(cloudflare_kv, "put", put)
+    monkeypatch.setattr(cloudflare_kv, "delete", delete)
+
+    app = FastAPI()
+    app.include_router(api_keys.router)
+    client = TestClient(app, headers={"Authorization": "Bearer test-admin-key"})
+    created = client.post("/carbon/api_keys", json={"label": "runner", "notes": "n"}).json()
+    return client, fresh_db, kv, fail, created
+
+
+def test_regenerate_swaps_token_and_keeps_row(keys_client):
+    from api.api_keys import _hash_token
+
+    client, db, kv, _, created = keys_client
+    old_hash = _hash_token(created["token"])
+
+    resp = client.post(f"/carbon/api_keys/{created['id']}/regenerate")
+    assert resp.status_code == 200
+    body = resp.json()
+    new_hash = _hash_token(body["token"])
+    assert body["token"].startswith("ckp_") and body["token"] != created["token"]
+    assert (body["id"], body["label"], body["notes"]) == (created["id"], "runner", "n")
+    assert "kv_warning" not in body
+    assert kv == {new_hash: "runner"}
+    assert db.api_key_lookup_active(old_hash) is None
+    assert db.api_key_lookup_active(new_hash)["id"] == created["id"]
+
+
+def test_regenerate_rejects_revoked_and_missing(keys_client):
+    client, _, kv, _, created = keys_client
+    client.delete(f"/carbon/api_keys/{created['id']}")
+    assert client.post(f"/carbon/api_keys/{created['id']}/regenerate").status_code == 409
+    assert client.post("/carbon/api_keys/999/regenerate").status_code == 404
+    assert kv == {}
+
+
+def test_regenerate_kv_put_failure_keeps_old_token(keys_client):
+    from api.api_keys import _hash_token
+
+    client, db, kv, fail, created = keys_client
+    old_hash = _hash_token(created["token"])
+    fail.add("put")
+    assert client.post(f"/carbon/api_keys/{created['id']}/regenerate").status_code == 502
+    assert kv == {old_hash: "runner"}
+    assert db.api_key_lookup_active(old_hash)["id"] == created["id"]
+
+
+def test_regenerate_old_hash_delete_failure_is_a_warning(keys_client):
+    from api.api_keys import _hash_token
+
+    client, db, kv, fail, created = keys_client
+    old_hash = _hash_token(created["token"])
+    fail.add("delete")
+    body = client.post(f"/carbon/api_keys/{created['id']}/regenerate").json()
+    assert "kv_warning" in body
+    # The origin rejects the old token already; KV keeps it until the reconciler runs.
+    assert db.api_key_lookup_active(old_hash) is None
+    assert set(kv) == {old_hash, _hash_token(body["token"])}
+
+
+def test_key_reads_need_admin_in_process(keys_client):
+    from fastapi.testclient import TestClient
+
+    client, _, _, _, created = keys_client
+    anon = TestClient(client.app)
+    assert anon.get("/carbon/api_keys").status_code == 401
+    assert anon.get(f"/carbon/api_keys/{created['id']}/stats").status_code == 401
+    assert client.get("/carbon/api_keys").json()[0]["label"] == "runner"

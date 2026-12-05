@@ -48,8 +48,8 @@ auth mechanisms, and conflating them is the easiest way to leave a gap.
 | Route | Auth at origin | Worker adds auth? | CF Access adds auth? |
 |---|---|---|---|
 | `POST /v1/...` (proxy catch-all) | **`X-Worker-Origin-Secret` header**, checked only when `CF-Connecting-IP` is present (cloudflared sets it on every forwarded request) | Yes (bearer ↔ KV) | n/a (worker fronts this) |
-| `GET /dashboard`, `GET /carbon/*` reporting | **none** | n/a (not fronted) | **Yes, only if you set it up** |
-| `POST/PATCH/DELETE /carbon/api_keys/*`, `POST /carbon/offset`, `POST /carbon/auto_offset/toggle` | `OFFSET_API_KEY` bearer, always | n/a | Yes, if set up |
+| `GET /dashboard`, `GET /carbon/*` reporting (except `/carbon/api_keys`) | **none** | n/a (not fronted) | **Yes, only if you set it up** |
+| `/carbon/api_keys/*` (all methods except `GET /_client_config`), `POST /carbon/offset`, `POST /carbon/auto_offset/toggle` | `OFFSET_API_KEY` bearer, always | n/a | Yes, if set up |
 
 Three things follow from this:
 
@@ -459,14 +459,17 @@ If you ever take the worker out of the path:
 ## Reference: API endpoints
 
 All `/carbon/api_keys` endpoints require `Authorization: Bearer
-${OFFSET_API_KEY}` for mutations. `GET` is unauthenticated (assumes Access
-is in front).
+${OFFSET_API_KEY}`, reads included (labels, notes and usage are not public).
+The one exception is `GET /carbon/api_keys/_client_config`, which only returns
+the public API URL for the dashboard's snippets.
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | `GET` | `/carbon/api_keys?include_revoked=false` | — | array of `{id, label, notes, created_at, last_used_at, revoked_at}` |
 | `POST` | `/carbon/api_keys` | `{label, notes?}` | `{...row, token, warning}` — `token` shown once |
 | `PATCH` | `/carbon/api_keys/{id}` | `{label?, notes?}` | updated row |
+| `GET` | `/carbon/api_keys/{id}/stats?range=7d` | — | 7-day totals, daily series, recent requests |
+| `POST` | `/carbon/api_keys/{id}/regenerate` | — | `{...row, token, warning}` plus `kv_warning` if the old hash's KV delete failed — new `token` shown once; same id, label, notes and history |
 | `DELETE` | `/carbon/api_keys/{id}` | — | revoked row, plus `warning` if KV delete failed |
 
 Internal call paths:
@@ -474,5 +477,10 @@ Internal call paths:
 - `POST` → local INSERT → KV PUT → return token (rollback on KV failure)
 - `PATCH` (label change) → local UPDATE → KV PUT (drift logged on failure)
 - `DELETE` → local UPDATE `revoked_at` → KV DELETE (drift logged on failure)
+- `regenerate` → KV PUT new hash → local UPDATE `key_hash` → KV DELETE old
+  hash. A failed PUT changes nothing (502, old token keeps working); a failed
+  old-hash DELETE is logged and the reconciler removes the orphan. The origin
+  rejects the old token at once; edges may accept it for up to ~60s (KV
+  read cache).
 - Reconciler → enumerate local + KV → re-PUT every active key (idempotent;
   heals stale labels too) and DELETE every KV orphan

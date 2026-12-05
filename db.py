@@ -440,6 +440,24 @@ def api_key_revoke(key_id: int) -> dict | None:
         return dict(row) if row else None
 
 
+def api_key_replace_hash(key_id: int, new_hash: str) -> dict | None:
+    """Point an active key at a new token hash. Returns the row, or None when
+    the key is missing or revoked (nothing is changed then)."""
+    with _db_lock:
+        conn = _get_conn()
+        cur = conn.execute(
+            "UPDATE api_keys SET key_hash = ? WHERE id = ? AND revoked_at IS NULL",
+            (new_hash, key_id),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT * FROM api_keys WHERE id = ?", (key_id,)
+        ).fetchone()
+        return dict(row)
+
+
 def api_key_update_label(key_id: int, label: str | None, notes: str | None) -> dict | None:
     fields = []
     params: list = []
