@@ -25,7 +25,7 @@ Your clients keep hitting the same endpoint as before -- Carbon Proxy forwards e
 - **Per-client attribution** -- identifies requests by API key, `X-Carbon-Source` header, `user` field, or User-Agent
 - **Carbon intensity** -- static gCO2/kWh value or real-time data from electricityMap API
 - **Carbon offset purchasing** -- integrated with Patch.io and Tree-Nation APIs
-- **Web dashboard** -- live power charts, daily breakdown, CO2 equivalents
+- **Web dashboard** -- live power, daily use by client and model, request log, offsets, API keys
 - **REST API** -- query summaries, daily breakdowns, individual requests, and more
 
 ## Setup
@@ -141,19 +141,30 @@ All requests are forwarded transparently to the upstream backend. POST requests 
 |---|---|
 | `GET /carbon/summary` | Aggregate totals (energy, CO2, tokens, equivalents) |
 | `GET /carbon/daily` | Daily breakdown by source |
+| `GET /carbon/models` | Totals per model |
+| `GET /carbon/today` | CO2 so far today, and the usual amount by this time of day |
+| `GET /carbon/history` | Running totals of emitted and offset CO2, per day |
 | `GET /carbon/requests` | Individual request log (paginated) |
 | `GET /carbon/equivalents` | CO2 equivalents (trees, phone charges, Google searches) |
 | `GET /carbon/sources` | List of known client sources |
+| `GET /carbon/sources/keyless` | Client sources that did not use an API key |
 | `GET /carbon/live` | Current power draw (latest sample) |
 | `GET /carbon/balance` | Emissions vs offsets balance |
 | `GET /carbon/offsets` | Offset purchase history |
 | `POST /carbon/offset` | Trigger manual offset purchase (requires auth) |
 
-All GET endpoints support optional query parameters: `source`, `model`, `since`, `until`.
+`summary`, `daily`, `requests` and `equivalents` accept the optional query parameters `source`, `model`, `since` and `until`. `models` accepts all of them except `model`, and `today` accepts `source`.
 
 ### Dashboard
 
-`GET /dashboard` -- web UI with live power charts, gauges, daily breakdown, and CO2 equivalents.
+`GET /dashboard` -- web UI with four pages. Live power and the offset balance stay in the sidebar.
+
+- **Overview** -- CO2, energy, requests and tokens for a period, per day (bars or a year heatmap), by source and by model
+- **Requests** -- the request log, filtered by source, model and period
+- **Offsets** -- buy an offset, purchase history, and the auto-offset switch
+- **API keys** -- create, rename, regenerate and revoke keys, with the use of each one
+
+Requests without an API key are named after their `X-Carbon-Source` header or User-Agent and marked "No key". Buying offsets and managing keys need `OFFSET_API_KEY`, which the page asks for once and keeps in the browser.
 
 ## Carbon Offsets
 

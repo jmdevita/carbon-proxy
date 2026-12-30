@@ -2,338 +2,290 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#181818">
 <title>Carbon Proxy</title>
 <link rel="icon" type="image/png" sizes="48x48" href="/static/favicon.png">
 <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-<!-- Exact versions with integrity hashes: this page holds the management key
+<!-- Exact version with integrity hash: this page holds the management key
      in localStorage, so a changed CDN file must fail to load, not run. -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js" integrity="sha384-Emf5ZVIUiarAdhkgtqK+5/Z5qIvM6QoVrS+qAVtfyZVuD5lIHrac0me485+Antp0" crossorigin="anonymous"></script>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css" integrity="sha384-HphS8cQyN+eYiJ5PMbzShG6qZdRtvHPVLPkYb8JwMkmNgaIxrFVDhQe3jIbq3EZ2" crossorigin="anonymous">
 <link rel="stylesheet" href="/static/dashboard.css">
 </head>
 <body>
-<div class="container">
 
-<div id="autoOffsetBanner" class="alert-banner" style="display:none">
-  <span id="autoOffsetBannerText"></span>
-  <button class="btn btn-primary" onclick="openOffsetModal()">Offset Now</button>
-</div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-overview" viewBox="0 0 16 16"><path d="M3 13V8M8 13V3M13 13V6"/></symbol>
+    <symbol id="i-requests" viewBox="0 0 16 16"><path d="M3 4H13M3 8H13M3 12H9"/></symbol>
+    <symbol id="i-offsets" viewBox="0 0 16 16"><path d="M13 3C7 3 3 6 3 10C3 12 5 13 7 13C11 13 13 9 13 3Z"/></symbol>
+    <symbol id="i-keys" viewBox="0 0 16 16"><path d="M6 13A3 3 0 1 0 6 7A3 3 0 1 0 6 13ZM8.2 7.8L13 3M11 5L13 7"/></symbol>
+  </defs>
+</svg>
 
-<header>
-  <div class="logo">
-    <div>carbon<span>proxy</span></div>
-    <div style="font-weight:400;font-size:0.65rem;color:var(--muted);margin-top:2px;">Carbon footprint tracking for self-hosted LLMs</div>
-  </div>
-  <div class="header-actions">
-    <div class="status"></div>
-    <button class="btn" onclick="refreshAll()">Refresh</button>
-    <button class="btn btn-primary" id="offsetBtn" onclick="openOffsetModal()">Offset Now</button>
-  </div>
-</header>
-
-<!-- Filters -->
-<div class="filter-bar">
-  <div class="filter-group" id="timeFilter">
-    <button class="filter-btn active" data-range="today">Today</button>
-    <button class="filter-btn" data-range="7d">7D</button>
-    <button class="filter-btn" data-range="30d">30D</button>
-    <button class="filter-btn" data-range="all">All</button>
-  </div>
-  <select class="filter-select" id="sourceFilter">
-    <option value="">All Sources</option>
-  </select>
-</div>
-
-<!-- Hero Gauges -->
-<div class="gauges">
-  <div class="gauge" id="energyGauge" style="display:none;">
-    <div class="gauge-ring">
-      <svg viewBox="0 0 140 140">
-        <circle class="bg" cx="70" cy="70" r="62"/>
-        <circle class="fill" id="gaugeEnergy" cx="70" cy="70" r="62"
-          stroke-dasharray="389.56" stroke-dashoffset="389.56"/>
-      </svg>
-      <div class="gauge-value">
-        <div class="gauge-number" id="gEnergy">0</div>
-        <div class="gauge-unit">kWh</div>
+<div class="app">
+  <aside class="sidebar">
+    <a class="logo" href="#overview" aria-label="Carbon Proxy overview">
+      <img src="/static/favicon.svg" width="26" height="26" alt="">
+      <span>carbon<b>proxy</b></span>
+    </a>
+    <nav class="nav" aria-label="Pages">
+      <a href="#overview"><svg><use href="#i-overview"/></svg>Overview</a>
+      <a href="#requests"><svg><use href="#i-requests"/></svg>Requests</a>
+      <a href="#offsets"><svg><use href="#i-offsets"/></svg>Offsets</a>
+      <a href="#keys"><svg><use href="#i-keys"/></svg>API keys</a>
+    </nav>
+    <div class="side-power" data-power-card>
+      <div class="row"><span class="muted">Live power</span><span class="muted small" data-active-requests></span></div>
+      <div class="row row-end">
+        <div class="big"><span data-watts>--</span><small>W</small></div>
+        <div class="small muted right"><div data-cpu></div><div data-gpu></div></div>
       </div>
+      <svg class="power-line" data-power-line viewBox="0 0 200 52" preserveAspectRatio="none" role="img" aria-label="Power over the last few minutes"></svg>
+      <div class="small muted" data-power-note hidden></div>
     </div>
-    <div class="gauge-label">Energy consumed</div>
-  </div>
-  <div class="gauge">
-    <div class="gauge-ring">
-      <svg viewBox="0 0 140 140">
-        <circle class="bg" cx="70" cy="70" r="62"/>
-        <circle class="fill" id="gaugeEmissions" cx="70" cy="70" r="62"
-          stroke-dasharray="389.56" stroke-dashoffset="389.56"/>
-      </svg>
-      <div class="gauge-value">
-        <div class="gauge-number" id="gEmissions">0</div>
-        <div class="gauge-unit">g CO2</div>
-      </div>
+    <div class="side-balance">
+      <div class="status" data-balance-status>--</div>
+      <div class="big"><span data-balance-value>--</span><small data-balance-caption></small></div>
+      <div class="meter"><div class="row"><span class="muted">Offset</span><span data-offset-mass>--</span></div><div class="track"><i class="lime" data-offset-bar></i></div></div>
+      <div class="meter"><div class="row"><span class="muted">Emitted</span><span data-emitted-mass>--</span></div><div class="track"><i data-emitted-bar></i></div></div>
+      <button class="btn primary" type="button" data-action="offset-now">Offset now</button>
+      <div class="small muted center" data-auto-note></div>
     </div>
-    <div class="gauge-label">Emissions</div>
-  </div>
-  <div class="gauge">
-    <div class="gauge-ring">
-      <svg viewBox="0 0 140 140">
-        <circle class="bg" cx="70" cy="70" r="62"/>
-        <circle class="fill" id="gaugeRequests" cx="70" cy="70" r="62"
-          stroke-dasharray="389.56" stroke-dashoffset="389.56"/>
-      </svg>
-      <div class="gauge-value">
-        <div class="gauge-number" id="gRequests">0</div>
-        <div class="gauge-unit">requests</div>
-      </div>
-    </div>
-    <div class="gauge-label">Total requests</div>
-  </div>
-  <div class="gauge">
-    <div class="gauge-ring">
-      <svg viewBox="0 0 140 140">
-        <circle class="bg" cx="70" cy="70" r="62"/>
-        <circle class="fill" id="gaugeTokens" cx="70" cy="70" r="62"
-          stroke-dasharray="389.56" stroke-dashoffset="389.56"/>
-      </svg>
-      <div class="gauge-value">
-        <div class="gauge-number" id="gTokens">0</div>
-        <div class="gauge-unit">tokens</div>
-      </div>
-    </div>
-    <div class="gauge-label">Total tokens</div>
-  </div>
-</div>
+  </aside>
 
-<!-- Equivalents (auto-scrolling carousel, drag/scroll to navigate) -->
-<div class="equiv-carousel" id="equivCarousel">
-  <div class="equiv-track" id="equivTrack"></div>
-</div>
-
-<!-- Offset Balance -->
-<div class="balance-section">
-  <div class="balance-header">
-    <div class="balance-title">Carbon Debt</div>
-    <div class="balance-amount" id="balanceText">--</div>
-  </div>
-  <div class="balance-bar-bg">
-    <div class="balance-bar-fill" id="balanceBar" style="width:0%"></div>
-  </div>
-  <div class="balance-meta">
-    <span id="balanceLeft">--</span>
-    <span id="balanceRight">--</span>
-  </div>
-</div>
-
-<!-- Live Power -->
-<div class="section">
-  <div class="section-header" onclick="toggleSection('livePower')">
-    <div class="section-title">Live Power</div>
-    <div class="section-actions">
-      <button class="btn" id="liveToggle" onclick="event.stopPropagation();toggleLiveChart()" style="font-size:0.72rem;padding:4px 10px;">Pause</button>
-      <div class="section-toggle" id="livePower-arrow">&#9660;</div>
-    </div>
-  </div>
-  <div class="section-content" id="livePower">
-    <div class="live-strip">
-      <div class="live-item"><span class="live-label">CPU</span> <span class="live-val" id="cpuW">--</span></div>
-      <div class="live-item"><span class="live-label">GPU</span> <span class="live-val" id="gpuW">--</span></div>
-      <div class="live-item"><span class="live-label">Total</span> <span class="live-val" id="totalW">--</span></div>
-      <div class="live-item"><span class="live-label">Source</span> <span class="live-val" id="pSource">--</span></div>
-      <div class="live-item"><span class="live-label">Active</span> <span class="live-val" id="activeR">0</span></div>
-    </div>
-    <div class="chart-card">
-      <canvas id="powerChart" height="180"></canvas>
-    </div>
-  </div>
-</div>
-
-<!-- Daily Breakdown -->
-<div class="section">
-  <div class="section-header" onclick="toggleSection('dailySection')">
-    <div class="section-title">Daily Breakdown</div>
-    <div class="section-actions">
-      <select class="filter-select" id="heatmapMetric" onclick="event.stopPropagation()" onchange="event.stopPropagation();updateDailyView()">
-        <option value="co2">CO2</option>
-        <option value="tokens">Tokens</option>
-        <option value="requests">Requests</option>
-      </select>
-      <button class="btn" id="dailyViewToggle" onclick="event.stopPropagation();toggleDailyView()">Heatmap</button>
-      <div class="section-toggle" id="dailySection-arrow">&#9660;</div>
-    </div>
-  </div>
-  <div class="section-content" id="dailySection">
-    <div class="chart-card" id="dailyChartCard">
-      <canvas id="dailyChart" height="200"></canvas>
-    </div>
-    <div class="chart-card" id="heatmapCard" style="display:none">
-      <div class="heatmap-wrap"><div id="heatmap"></div></div>
-      <div class="heatmap-legend">
-        <span>Less</span>
-        <span class="heatmap-cell heatmap-l0"></span>
-        <span class="heatmap-cell heatmap-l1"></span>
-        <span class="heatmap-cell heatmap-l2"></span>
-        <span class="heatmap-cell heatmap-l3"></span>
-        <span class="heatmap-cell heatmap-l4"></span>
-        <span>More</span>
-      </div>
-    </div>
-    <div class="table-card"><div class="table-scroll">
-      <table>
-        <thead><tr><th>Date</th><th>Source</th><th>Requests</th><th>Tokens</th><th>kWh</th><th>CO2 (kg)</th></tr></thead>
-        <tbody id="dailyTb"><tr><td colspan="6" style="color:var(--muted);text-align:center;">--</td></tr></tbody>
-      </table>
-    </div></div>
-  </div>
-</div>
-
-<!-- Recent Requests -->
-<div class="section">
-  <div class="section-header" onclick="toggleSection('reqSection')">
-    <div class="section-title">Recent Requests</div>
-    <div class="section-toggle" id="reqSection-arrow">&#9660;</div>
-  </div>
-  <div class="section-content" id="reqSection">
-    <div class="table-card"><div class="table-scroll">
-      <table>
-        <thead><tr><th>Time</th><th>Source</th><th>Model</th><th>In</th><th>Out</th><th>Duration</th><th>Energy</th><th>CO2</th><th>Src</th></tr></thead>
-        <tbody id="reqTb"><tr><td colspan="9" style="color:var(--muted);text-align:center;">--</td></tr></tbody>
-      </table>
-    </div></div>
-  </div>
-</div>
-
-<!-- Offset History -->
-<div class="section">
-  <div class="section-header" onclick="toggleSection('offsetSection')">
-    <div class="section-title">Offset History</div>
-    <div class="section-toggle" id="offsetSection-arrow">&#9660;</div>
-  </div>
-  <div class="section-content" id="offsetSection">
-    <div class="table-card"><div class="table-scroll">
-      <table>
-        <thead><tr><th>Time</th><th>Provider</th><th>CO2 (g)</th><th>Cost</th><th>Trees</th><th>Cert</th></tr></thead>
-        <tbody id="offTb"><tr><td colspan="6" style="color:var(--muted);text-align:center;">--</td></tr></tbody>
-      </table>
-    </div></div>
-  </div>
-</div>
-
-<!-- API Keys -->
-<div class="section">
-  <div class="section-header" onclick="toggleSection('apiKeysSection')">
-    <div class="section-title">API Keys</div>
-    <div class="section-actions">
-      <button class="btn btn-primary" onclick="event.stopPropagation();openCreateKeyModal()" style="font-size:0.72rem;padding:4px 10px;">New Key</button>
-      <label style="font-size:0.72rem;color:var(--muted);display:flex;align-items:center;gap:4px;" onclick="event.stopPropagation()">
-        <input type="checkbox" id="apiKeyShowRevoked" onchange="loadApiKeys()"> show revoked
-      </label>
-      <div class="section-toggle" id="apiKeysSection-arrow">&#9660;</div>
-    </div>
-  </div>
-  <div class="section-content" id="apiKeysSection">
-    <div class="keys-grid" id="apiKeysGrid">
-      <div class="keys-empty">Loading...</div>
-    </div>
-  </div>
-</div>
-
-</div>
-
-<!-- Offset Modal -->
-<div class="modal-overlay" id="offsetModal" onclick="if(event.target===this)closeOffsetModal()">
-  <div class="modal">
-    <h3>Offset Carbon</h3>
-    <div class="modal-field">
-      <label>Amount to offset (grams CO2)</label>
-      <input type="number" id="offsetAmount" min="1" step="1" onchange="fetchQuote()" oninput="clearQuote()">
-    </div>
-    <div id="quoteSection" style="display:none">
-      <div class="modal-quote" id="quoteDetails"></div>
-    </div>
-    <div class="modal-status" id="offsetStatus"></div>
-    <div class="modal-actions">
-      <button class="btn" onclick="closeOffsetModal()">Cancel</button>
-      <button class="btn" id="quoteBtn" onclick="fetchQuote()">Get Quote</button>
-      <button class="btn btn-primary" id="confirmOffsetBtn" onclick="confirmOffset()" style="display:none">Purchase</button>
-    </div>
-    <hr style="border:none;border-top:1px solid var(--border);margin:20px 0">
-    <div class="auto-offset-card">
-      <div class="auto-offset-row">
-        <label class="auto-offset-toggle">
-          <input type="checkbox" id="autoOffsetEnabled" onchange="toggleAutoOffset()">
-          <span>Enable auto-offset</span>
-        </label>
-        <span class="auto-offset-meta" id="autoOffsetMeta">--</span>
-      </div>
-      <p class="auto-offset-help">
-        When enabled, the server checks once per day and purchases offsets up to the daily cap.
-        Above the cap, purchases stop and a banner appears so you can offset manually.
-      </p>
-    </div>
-  </div>
-</div>
-
-<!-- Create API Key Modal -->
-<div class="modal-overlay" id="createKeyModal" onclick="if(event.target===this)closeCreateKeyModal()">
-  <div class="modal modal-wide">
-    <h3 id="createKeyTitle">Create API Key</h3>
-
-    <!-- Step 1: label + notes -->
-    <div id="createKeyForm">
-      <div class="modal-field">
-        <label>Label (shown as the source in logs)</label>
-        <input type="text" id="createKeyLabel" placeholder="e.g. claude-code, openwebui" maxlength="64">
-      </div>
-      <div class="modal-field">
-        <label>Notes (optional)</label>
-        <input type="text" id="createKeyNotes" placeholder="who or what uses this key" maxlength="255">
-      </div>
-      <div class="modal-status" id="createKeyStatus"></div>
-      <div class="modal-actions">
-        <button class="btn" onclick="closeCreateKeyModal()">Cancel</button>
-        <button class="btn btn-primary" id="createKeyConfirm" onclick="createApiKey()">Create</button>
-      </div>
+  <main>
+    <div class="banner" id="offline" role="status" hidden>Could not update. Showing the last data loaded. If this stays, reload the page to sign in again.</div>
+    <div class="banner" id="capBanner" role="status" hidden>
+      <span id="capText"></span>
+      <button class="btn" type="button" data-action="offset-now">Offset now</button>
     </div>
 
-    <!-- Step 2: reveal token + connect snippets -->
-    <div id="createKeyReveal" style="display:none">
-      <div class="reveal-warning">
-        <i class="mdi mdi-shield-key-outline"></i>
-        <span>Copy this token now &mdash; for security, it won't be shown again.</span>
-      </div>
-      <div class="modal-field">
-        <label>Your new token</label>
-        <div class="token-reveal">
-          <code id="createKeyToken"></code>
-          <button class="btn" onclick="copyNewToken()" id="copyTokenBtn">Copy</button>
+    <!-- Overview -->
+    <section class="view" id="view-overview" hidden>
+      <header class="page-head">
+        <h1>Overview</h1>
+        <div class="filters">
+          <select class="select" data-filter="source" aria-label="Source"></select>
+          <div class="seg" data-ranges role="group" aria-label="Period"></div>
+        </div>
+      </header>
+      <div class="kpis five" id="ovKpis"></div>
+      <div class="ov-grid">
+        <div class="card chart-card">
+          <div class="card-head">
+            <h2 id="dailyTitle">CO2 per day</h2>
+            <div class="legend" id="dailyLegend"></div>
+            <select class="select" id="dailyMetric" aria-label="Measure">
+              <option value="co2">CO2</option>
+              <option value="tokens">Tokens</option>
+              <option value="requests">Requests</option>
+            </select>
+            <div class="seg" id="dailyView" role="group" aria-label="Chart type">
+              <button type="button" data-view="chart">Bars</button>
+              <button type="button" data-view="heatmap">Heatmap</button>
+            </div>
+          </div>
+          <div class="chart-box" id="dailyBox"><canvas id="dailyChart" role="img" aria-label="Usage per day by source"></canvas></div>
+          <div id="heatBox" hidden>
+            <div class="heat-scroll" id="heatmap"></div>
+            <div class="heat-legend"><span>Less</span><i class="h0"></i><i class="h1"></i><i class="h2"></i><i class="h3"></i><i class="h4"></i><span>More</span></div>
+          </div>
+        </div>
+        <div class="card split-card">
+          <h2>By source</h2>
+          <div class="bars" id="bySource"></div>
+          <hr>
+          <h2>By model</h2>
+          <div class="bars" id="byModel"></div>
+          <hr>
+          <div class="row"><span class="muted" id="equivLabel"></span><b id="equivValue"></b></div>
         </div>
       </div>
+      <div class="phone-only card side-power-inline">
+        <span class="muted">Live power</span>
+        <svg class="power-line" data-power-line viewBox="0 0 200 52" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <b><span data-watts>--</span> W</b>
+      </div>
+      <div class="phone-only card row">
+        <div><div class="status" data-balance-status>--</div><b class="mid"><span data-balance-value></span> <span data-balance-caption></span></b></div>
+        <button class="btn primary" type="button" data-action="offset-now">Offset now</button>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Recent requests</h2><a class="link" href="#requests">View all</a></div>
+        <div class="table-wrap"><table class="table req-table"><thead data-req-head></thead><tbody id="recentRows"></tbody></table></div>
+      </div>
+    </section>
 
-      <div class="modal-field">
-        <label>Connect a client</label>
-        <div class="snippet-tabs" id="snippetTabs">
-          <div class="snippet-tab active" data-snippet="curl"><i class="mdi mdi-console"></i> curl</div>
-          <div class="snippet-tab" data-snippet="python"><i class="mdi mdi-language-python"></i> Python</div>
-          <div class="snippet-tab" data-snippet="openwebui"><i class="mdi mdi-application-brackets-outline"></i> OpenWebUI</div>
-          <div class="snippet-tab" data-snippet="claudecode"><i class="mdi mdi-robot-outline"></i> Claude Code</div>
+    <!-- Requests -->
+    <section class="view" id="view-requests" hidden>
+      <header class="page-head">
+        <h1>Requests</h1>
+        <div class="filters">
+          <select class="select" data-filter="model" aria-label="Model"></select>
+          <select class="select" data-filter="source" aria-label="Source"></select>
+          <div class="seg" data-ranges role="group" aria-label="Period"></div>
         </div>
-        <div class="snippet-body">
-          <button class="snippet-copy" onclick="copySnippet()" id="snippetCopyBtn">Copy</button>
-          <pre id="snippetContent"></pre>
+      </header>
+      <div class="kpis five" id="reqKpis"></div>
+      <div class="card">
+        <div class="table-wrap"><table class="table req-table"><thead data-req-head></thead><tbody id="reqRows"></tbody></table></div>
+        <div class="pager">
+          <span class="muted" id="pageInfo"></span>
+          <button class="btn" type="button" data-action="page-prev">Newer</button>
+          <button class="btn" type="button" data-action="page-next">Older</button>
         </div>
       </div>
+    </section>
 
-      <div class="modal-status" style="font-size:0.72rem;">
-        Propagation to all Cloudflare edges takes up to ~60 seconds.
+    <!-- Offsets -->
+    <section class="view" id="view-offsets" hidden>
+      <header class="page-head"><h1>Offsets</h1></header>
+      <div class="kpis" id="offKpis"></div>
+      <div class="off-grid">
+        <div class="stack">
+          <div class="card chart-card">
+            <div class="card-head"><h2>Offset and emitted over time</h2><div class="legend" id="histLegend"></div></div>
+            <div class="chart-box"><canvas id="histChart" role="img" aria-label="Total offset and total emitted CO2 over time"></canvas></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Purchase history</h2></div>
+            <div class="table-wrap history"><table class="table"><thead id="offHead"></thead><tbody id="offRows"></tbody></table></div>
+          </div>
+        </div>
+        <div class="stack off-side">
+          <form class="card" id="buyForm">
+            <h2>Buy an offset</h2>
+            <div>
+              <label for="buyAmount">Amount</label>
+              <div class="amount"><input id="buyAmount" type="number" inputmode="decimal" min="0.001" step="any" required><span class="muted">kg CO2</span></div>
+            </div>
+            <div class="seg" id="buyPresets" role="group" aria-label="Common amounts">
+              <button type="button" data-kg="1">1 kg</button>
+              <button type="button" data-kg="5">5 kg</button>
+              <button type="button" data-kg="10">10 kg</button>
+            </div>
+            <div class="facts" id="quoteBox" aria-live="polite"></div>
+            <button class="btn primary" type="submit" id="buyBtn" disabled>Buy</button>
+          </form>
+          <div class="card">
+            <div class="row"><h2 id="autoLabel">Auto-offset</h2>
+              <button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="autoLabel" id="autoSwitch"><i></i></button></div>
+            <p class="muted" id="autoHelp"></p>
+            <hr>
+            <div class="facts">
+              <div class="row"><span class="muted">Daily limit</span><span id="autoCap">--</span></div>
+              <div class="row"><span class="muted">Spent today</span><span id="autoSpent">--</span></div>
+            </div>
+          </div>
+        </div>
       </div>
-      <div class="modal-actions">
-        <button class="btn btn-primary" onclick="closeCreateKeyModal()">Done</button>
+    </section>
+
+    <!-- API keys -->
+    <section class="view" id="view-keys" hidden>
+      <header class="page-head">
+        <h1>API keys</h1>
+        <div class="filters" id="keyActions">
+          <input class="input" id="keySearch" type="search" placeholder="Find a key" aria-label="Find a key" hidden>
+          <select class="select" id="keyScope" aria-label="Which keys"></select>
+          <button class="btn primary" type="button" data-action="new-key">New key</button>
+        </div>
+      </header>
+      <div class="card empty" id="keysMessage" hidden></div>
+      <div id="keysBody" class="keys-body" hidden>
+        <div class="kpis" id="keyKpis"></div>
+        <div class="keys-grid">
+          <div class="stack">
+            <div class="card key-card">
+              <div class="table-wrap"><table class="table key-table">
+                <thead><tr><th>Key</th><th>Status</th><th class="wide">Last used</th><th class="wide" id="keyUseHead">7 days</th><th class="num wide">Requests</th><th class="num wide">Tokens</th><th class="num">CO2</th></tr></thead>
+                <tbody id="keyRows"></tbody>
+              </table></div>
+              <div class="pager" id="keyPager" hidden>
+                <span class="muted" id="keyPageInfo"></span>
+                <button class="btn" type="button" data-action="keys-prev">Previous</button>
+                <button class="btn" type="button" data-action="keys-next">Next</button>
+              </div>
+            </div>
+            <div class="card" id="keylessCard" hidden>
+              <div><h2>Without a key, last 7 days</h2><div class="small muted hint">Requests that sent no API key, named after the app that sent them</div></div>
+              <div class="table-wrap"><table class="table">
+                <thead><tr><th>Name</th><th class="num">Requests</th><th class="num wide">Tokens</th><th class="num">CO2</th></tr></thead>
+                <tbody id="keylessRows"></tbody>
+              </table></div>
+            </div>
+            <div class="card chart-card" id="keyChartCard">
+              <div class="card-head"><h2>CO2 per day by key</h2><div class="legend" id="keyLegend"></div></div>
+              <div class="chart-box"><canvas id="keyChart" role="img" aria-label="CO2 per day by API key, last 14 days"></canvas></div>
+            </div>
+          </div>
+          <div class="card key-detail" id="keyDetail"></div>
+        </div>
       </div>
-    </div>
-  </div>
+    </section>
+  </main>
+
+  <nav class="tabbar" aria-label="Pages">
+    <a href="#overview"><svg><use href="#i-overview"/></svg>Overview</a>
+    <a href="#requests"><svg><use href="#i-requests"/></svg>Requests</a>
+    <a href="#offsets"><svg><use href="#i-offsets"/></svg>Offsets</a>
+    <a href="#keys"><svg><use href="#i-keys"/></svg>API keys</a>
+  </nav>
 </div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+
+<!-- Yes/no question -->
+<dialog id="confirmDialog" aria-labelledby="confirmTitle">
+  <form method="dialog">
+    <h2 id="confirmTitle"></h2>
+    <p id="confirmText"></p>
+    <div class="dialog-actions"><button class="btn" value="">Cancel</button><button class="btn primary" value="yes" id="confirmYes"></button></div>
+  </form>
+</dialog>
+
+<!-- Admin key -->
+<dialog id="adminDialog" aria-labelledby="adminTitle">
+  <form method="dialog">
+    <h2 id="adminTitle">Enter the admin key</h2>
+    <p class="muted">Needed to buy offsets and manage API keys. It is the server's OFFSET_API_KEY, and is saved in this browser.</p>
+    <label for="adminInput">Admin key</label>
+    <input class="input" id="adminInput" type="password" autocomplete="off">
+    <div class="dialog-actions"><button class="btn" value="" formnovalidate>Cancel</button><button class="btn primary" value="save">Unlock</button></div>
+  </form>
+</dialog>
+
+<!-- New key -->
+<dialog id="newKeyDialog" aria-labelledby="newKeyTitle">
+  <form id="newKeyForm">
+    <h2 id="newKeyTitle">New API key</h2>
+    <div><label for="newKeyLabel">Name</label>
+      <input class="input" id="newKeyLabel" maxlength="64" placeholder="e.g. home-assistant" required>
+      <div class="small muted hint">Shown as the source of its requests</div></div>
+    <div><label for="newKeyNotes">Notes (optional)</label>
+      <input class="input" id="newKeyNotes" maxlength="255" placeholder="Who or what uses this key"></div>
+    <div class="error" id="newKeyError" role="alert"></div>
+    <div class="dialog-actions"><button class="btn" type="button" data-action="close-dialog">Cancel</button><button class="btn primary" type="submit" id="newKeyCreate">Create</button></div>
+  </form>
+</dialog>
+
+<!-- Token, shown once -->
+<dialog id="tokenDialog" class="wide-dialog" aria-labelledby="tokenTitle">
+  <div class="row"><h2 id="tokenTitle"></h2><span class="muted" id="tokenLabel"></span></div>
+  <div class="warn-box">Copy this key now. It won't be shown again.</div>
+  <div class="token"><code id="tokenText"></code><button class="btn primary" type="button" data-action="copy-token">Copy</button></div>
+  <h3>Connect a client</h3>
+  <div class="seg" id="snippetTabs" role="group" aria-label="Client">
+    <button type="button" data-snippet="curl">curl</button>
+    <button type="button" data-snippet="python">Python</button>
+    <button type="button" data-snippet="openwebui">Open WebUI</button>
+    <button type="button" data-snippet="claudecode">Claude Code</button>
+  </div>
+  <div class="snippet"><pre id="snippetText"></pre><button class="btn" type="button" data-action="copy-snippet">Copy snippet</button></div>
+  <div class="row"><span class="small muted">Works everywhere within about a minute.</span><button class="btn" type="button" data-action="close-dialog">Done</button></div>
+</dialog>
 
 <script src="/static/dashboard.js"></script>
 </body>

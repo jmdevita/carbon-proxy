@@ -111,12 +111,12 @@ def test_electricitymap_failure_backs_off_and_keeps_last_value(monkeypatch):
 
 # --- database ---------------------------------------------------------------
 
-def _insert(db, timestamp, source="a", co2=1.0):
+def _insert(db, timestamp, source="a", co2=1.0, model=""):
     conn = db._get_conn()
     conn.execute(
-        "INSERT INTO requests (timestamp, source, tokens_in, tokens_out, energy_joules, co2_grams, local_date) "
-        "VALUES (?, ?, 10, 5, 3600.0, ?, ?)",
-        (timestamp, source, co2, db._local_date(timestamp)),
+        "INSERT INTO requests (timestamp, source, model, tokens_in, tokens_out, energy_joules, co2_grams, local_date) "
+        "VALUES (?, ?, ?, 10, 5, 3600.0, ?, ?)",
+        (timestamp, source, model, co2, db._local_date(timestamp)),
     )
     conn.commit()
 
@@ -416,3 +416,70 @@ def test_payload_covers_the_templates_and_stays_small(fresh_db):
     assert used <= v.keys()
     # TRMNL documents a 5 KB limit; stay under the older 2 KB figure as well
     assert len(json.dumps(payload)) < 2000
+
+
+# --- dashboard data ---
+
+
+def test_model_breakdown_filters_and_orders_by_co2(fresh_db):
+    _insert(fresh_db, "2026-06-10T15:00:00+00:00", co2=1.0, source="a", model="small")
+    _insert(fresh_db, "2026-06-10T15:00:00+00:00", co2=9.0, source="b", model="big")
+    _insert(fresh_db, "2026-06-01T15:00:00+00:00", co2=50.0, source="a", model="small")
+    rows = fresh_db.get_model_breakdown(since="2026-06-05")
+    assert [(r["model"], r["requests"], r["co2_grams"]) for r in rows] == [("big", 1, 9.0), ("small", 1, 1.0)]
+    assert [r["model"] for r in fresh_db.get_model_breakdown(source="a")] == ["small"]
+
+
+def test_balance_history_is_cumulative_without_gaps(fresh_db):
+    _insert(fresh_db, "2026-06-10T15:00:00+00:00", co2=3.0)
+    _insert(fresh_db, "2026-06-13T02:00:00+00:00", co2=4.0)  # evening of the 12th, local
+    fresh_db._get_conn().execute(
+        "INSERT INTO offsets (timestamp, provider, co2_grams_offset) VALUES (?, 'x', 10)",
+        ("2026-06-11T15:00:00+00:00",),
+    )
+    rows = fresh_db.get_balance_history(today=_at("2026-06-13").date())
+    assert [(r["date"][-2:], r["emitted_grams"], r["offset_grams"]) for r in rows] == [
+        ("10", 3.0, 0.0), ("11", 3.0, 10.0), ("12", 7.0, 10.0), ("13", 7.0, 10.0),
+    ]
+
+
+def test_balance_history_empty(fresh_db):
+    assert fresh_db.get_balance_history() == []
+
+
+def test_co2_pulse_for_one_source(fresh_db):
+    now = _at("2026-06-10T16:00:00+00:00")
+    _insert(fresh_db, "2026-06-08T14:00:00+00:00", co2=10.0, source="old")
+    _insert(fresh_db, "2026-06-09T14:00:00+00:00", co2=4.0, source="new")
+    _insert(fresh_db, "2026-06-10T14:00:00+00:00", co2=6.0, source="new")
+    pulse = fresh_db.get_co2_pulse(now=now, source="new")
+    assert pulse["days"][-1][1] == 6.0
+    assert pulse["usual_by_now"] == 4.0
+
+
+def test_keyless_sources_exclude_active_revoked_and_static_keys(fresh_db):
+    for source in ("active", "old", "static", "python-httpx", "k" * 64):
+        _insert(fresh_db, "2026-06-10T15:00:00+00:00", source=source)
+    fresh_db.api_key_create("h1", "active")
+    fresh_db.api_key_revoke(fresh_db.api_key_create("h2", "old"))
+    fresh_db.api_key_create("h3", "k" * 70)  # logged under its first 64 characters
+    assert fresh_db.get_keyless_sources({"static"}) == ["python-httpx"]
+
+
+def test_dashboard_endpoints(fresh_db):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.reporting import router
+
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    assert client.get("/carbon/models").json() == []
+    assert client.get("/carbon/history").json() == []
+    assert client.get("/carbon/today").json()["usual_by_now"] is None
+    assert client.get("/carbon/sources/keyless").json() == []
+    fresh_db.log_request("a", "m", 10, 5, 2000, co2_grams=1.5, cached_tokens=30)
+    assert client.get("/carbon/today", params={"source": "a"}).json()["co2_grams"] == 1.5
+    assert client.get("/carbon/history").json()[-1]["emitted_grams"] == 1.5
+    summary = client.get("/carbon/summary").json()
+    assert (summary["total_cached_tokens"], summary["avg_duration_ms"]) == (30, 2000)

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Body, Query, HTTPException, Request
 
 import db
 from energy.carbon import equivalents
-from config import settings
+from config import get_api_key_map, settings
 from energy.power import monitor as power_monitor
 from api.offsets import purchase_offset, get_quote, get_auto_offset_status
 from api import auto_offset
@@ -39,6 +39,36 @@ async def daily(
     )
 
 
+@router.get("/models")
+async def models(
+    source: str | None = Query(None),
+    since: str | None = Query(None),
+    until: str | None = Query(None),
+):
+    """Totals per model, highest CO2 first."""
+    return await asyncio.to_thread(
+        db.get_model_breakdown, source=source, since=since, until=until,
+    )
+
+
+@router.get("/today")
+async def today(source: str | None = Query(None)):
+    """CO2 so far today, and the usual amount by this time of day."""
+    pulse = await asyncio.to_thread(db.get_co2_pulse, source=source)
+    day, co2_grams = pulse["days"][-1]
+    return {
+        "date": day.isoformat(),
+        "co2_grams": co2_grams,
+        "usual_by_now": pulse["usual_by_now"],
+    }
+
+
+@router.get("/history")
+async def history():
+    """Running totals of emitted and offset CO2, one entry per day."""
+    return await asyncio.to_thread(db.get_balance_history)
+
+
 @router.get("/requests")
 async def requests(
     source: str | None = Query(None),
@@ -71,6 +101,13 @@ async def get_equivalents(
 @router.get("/sources")
 async def sources():
     return await asyncio.to_thread(db.get_sources)
+
+
+@router.get("/sources/keyless")
+async def keyless_sources():
+    """Sources seen in requests that did not use an API key."""
+    known = set(get_api_key_map().values())
+    return await asyncio.to_thread(db.get_keyless_sources, known)
 
 
 @router.get("/live")

@@ -2,7 +2,7 @@ import sqlite3
 import asyncio
 import threading
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from config import settings
@@ -237,7 +237,9 @@ def get_summary(
                 COALESCE(SUM(energy_joules), 0) as total_energy_joules,
                 COALESCE(SUM(energy_joules) / 3600000.0, 0) as total_energy_kwh,
                 COALESCE(SUM(co2_grams), 0) as total_co2_grams,
-                COALESCE(SUM(co2_grams) / 1000.0, 0) as total_co2_kg
+                COALESCE(SUM(co2_grams) / 1000.0, 0) as total_co2_kg,
+                COALESCE(SUM(cached_tokens), 0) as total_cached_tokens,
+                COALESCE(AVG(duration_ms), 0) as avg_duration_ms
             FROM requests {where}
         """
         row = conn.execute(query, params).fetchone()
@@ -274,7 +276,71 @@ def get_daily_breakdown(
         return [dict(row) for row in rows]
 
 
-def get_co2_pulse(days: int = 14, now: datetime | None = None) -> dict:
+def get_model_breakdown(
+    source: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> list[dict]:
+    """Totals per model, highest CO2 first."""
+    where, params = _request_filters(source, None, since, until)
+    with _db_lock:
+        conn = _get_conn()
+        rows = conn.execute(
+            f"""
+            SELECT model,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(tokens_in + tokens_out), 0) AS total_tokens,
+                   COALESCE(SUM(energy_joules), 0) / 3600000.0 AS energy_kwh,
+                   COALESCE(SUM(co2_grams), 0) AS co2_grams
+            FROM requests {where}
+            GROUP BY model
+            ORDER BY co2_grams DESC, requests DESC
+            """,
+            params,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def get_balance_history(today: date | None = None) -> list[dict]:
+    """Running totals of emitted and offset CO2 at the end of each local day,
+    from the first recorded day to today, with no gaps."""
+    with _db_lock:
+        conn = _get_conn()
+        emitted = {
+            r["local_date"]: r["co2"]
+            for r in conn.execute(
+                "SELECT local_date, SUM(co2_grams) AS co2 FROM requests "
+                "WHERE local_date != '' GROUP BY local_date"
+            )
+        }
+        offsets = conn.execute("SELECT timestamp, co2_grams_offset FROM offsets").fetchall()
+    offset: dict[str, float] = {}
+    for r in offsets:
+        day = _local_date(r["timestamp"])
+        offset[day] = offset.get(day, 0.0) + r["co2_grams_offset"]
+    if not emitted and not offset:
+        return []
+
+    day = date.fromisoformat(min([*emitted, *offset]))
+    last = today or datetime.now(_report_tz()).date()
+    history = []
+    total_emitted = total_offset = 0.0
+    while day <= last:
+        key = day.isoformat()
+        total_emitted += emitted.get(key, 0.0)
+        total_offset += offset.get(key, 0.0)
+        history.append({
+            "date": key,
+            "emitted_grams": round(total_emitted, 4),
+            "offset_grams": round(total_offset, 4),
+        })
+        day += timedelta(days=1)
+    return history
+
+
+def get_co2_pulse(
+    days: int = 14, now: datetime | None = None, source: str | None = None,
+) -> dict:
     """CO2 per local day for the last `days` days (oldest first, today last),
     plus the usual amount by this time of day.
 
@@ -285,18 +351,21 @@ def get_co2_pulse(days: int = 14, now: datetime | None = None) -> dict:
     """
     local_now = (now or datetime.now(timezone.utc)).astimezone(_report_tz())
     dates = [local_now.date() - timedelta(days=n) for n in range(days - 1, -1, -1)]
+    by_source = " AND source = ?" if source else ""
+    extra = (source,) if source else ()
     with _db_lock:
         conn = _get_conn()
         totals = {
             r["local_date"]: r["co2"]
             for r in conn.execute(
                 "SELECT local_date, SUM(co2_grams) AS co2 FROM requests "
-                "WHERE local_date BETWEEN ? AND ? GROUP BY local_date",
-                (dates[0].isoformat(), dates[-1].isoformat()),
+                f"WHERE local_date BETWEEN ? AND ?{by_source} GROUP BY local_date",
+                (dates[0].isoformat(), dates[-1].isoformat(), *extra),
             )
         }
         first = conn.execute(
-            "SELECT MIN(local_date) FROM requests WHERE local_date != ''"
+            f"SELECT MIN(local_date) FROM requests WHERE local_date != ''{by_source}",
+            extra,
         ).fetchone()[0]
         by_now = []
         for day in dates[:-1]:
@@ -305,8 +374,8 @@ def get_co2_pulse(days: int = 14, now: datetime | None = None) -> dict:
             cutoff = datetime.combine(day, local_now.time(), _report_tz())
             by_now.append(conn.execute(
                 "SELECT COALESCE(SUM(co2_grams), 0) FROM requests "
-                "WHERE local_date = ? AND timestamp <= ?",
-                (day.isoformat(), cutoff.astimezone(timezone.utc).isoformat()),
+                f"WHERE local_date = ? AND timestamp <= ?{by_source}",
+                (day.isoformat(), cutoff.astimezone(timezone.utc).isoformat(), *extra),
             ).fetchone()[0])
     return {
         "days": [(d, totals.get(d.isoformat(), 0.0)) for d in dates],
@@ -386,6 +455,20 @@ def get_sources() -> list[str]:
             "SELECT DISTINCT source FROM requests ORDER BY source"
         ).fetchall()
         return [row["source"] for row in rows]
+
+
+def get_keyless_sources(known: set[str]) -> list[str]:
+    """Sources that no API key accounts for: requests named after a user agent
+    or a self-declared X-Carbon-Source header. Revoked keys still count as
+    keys. `known` holds names from the static .env key map."""
+    with _db_lock:
+        conn = _get_conn()
+        rows = conn.execute(
+            "SELECT DISTINCT source FROM requests "
+            "WHERE source NOT IN (SELECT substr(label, 1, 64) FROM api_keys) "
+            "ORDER BY source"
+        ).fetchall()
+        return [row["source"] for row in rows if row["source"] not in known]
 
 
 def get_kv(key: str, default: str | None = None) -> str | None:

@@ -1,1443 +1,1078 @@
-const CIRC = 2 * Math.PI * 62;
-const MAX_POWER_POINTS = 120; // 2 minutes at 1s intervals
+// Carbon Proxy dashboard. Four pages in one document, switched by the URL hash.
+// Each page fetches only what it shows; live power and the balance are shared.
 
-// -- State --
-let activeRange = 'today';
-let activeSource = '';
-let liveChartEnabled = true;
+// -- Settings --
+const LIVE_MS = 3000;
+const DATA_MS = 30000;
+const POWER_POINTS = 120;          // 6 minutes at LIVE_MS
+const PAGE_SIZE = 50;
+const HEATMAP_WEEKS = 53;
+const WEEKLY_AFTER_DAYS = 92;      // longer periods are drawn as weekly bars
+const IDLE_DAYS = 30;
+const NEW_KEY_HOURS = 24;
+const SEARCH_ABOVE = 8;             // keys before the search box appears
+const KEYS_PER_PAGE = 8;
+const ADMIN_KEY = 'offset_api_key'; // localStorage name, kept from earlier versions
 
-// -- Helpers --
-function esc(s) { const e = document.createElement('span'); e.textContent = s; return e.innerHTML; }
-function safeUrl(u) { try { const x = new URL(u); return (x.protocol==='https:'||x.protocol==='http:') ? x.href : ''; } catch(e) { return ''; } }
-function fmt(n, d=2) { return n == null || isNaN(n) ? '0' : Number(n).toFixed(d); }
-const _compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
-function fmtShort(n) { if (n < 0.01 && n > 0) return n.toExponential(1); return n < 1000 ? fmt(n, n < 1 ? 4 : 1) : _compact.format(n); }
-function fmtTime(iso) { if (!iso) return '--'; return new Date(iso).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}); }
-function fmtDur(ms) { return ms < 1000 ? ms+'ms' : (ms/1000).toFixed(1)+'s'; }
-function srcTag(s) { return `<span class="tag tag-${s||'none'}">${s||'none'}</span>`; }
+// Checked for color-blind separation on the card color. Any further sources
+// share OTHER_COLOR rather than getting a hue that looks like one of these.
+const SOURCE_COLORS = ['#3987e5', '#c98500', '#9085e9', '#e76624', '#00a888'];
+const OTHER_COLOR = '#8a8a8a';
+const OTHER = 'Other';
+const CARD = '#212121';
+const LIME = '#bffb4f';
+const MUTED = '#a3a3a3';
+const TEXT = '#ececec';
 
-function setGauge(id, pct) {
-  const offset = CIRC * (1 - Math.min(1, pct));
-  document.getElementById(id).setAttribute('stroke-dashoffset', offset);
-}
-
-function logPct(val, base) { return val <= 0 ? 0 : Math.min(1, Math.log(1+val) / Math.log(1+base)); }
-
-function toggleSection(id) {
-  const el = document.getElementById(id);
-  const arrow = document.getElementById(id + '-arrow');
-  el.classList.toggle('collapsed');
-  arrow.style.transform = el.classList.contains('collapsed') ? 'rotate(-90deg)' : '';
-}
-
-// -- Filters --
-function getTimeRange() {
-  const now = new Date();
-  if (activeRange === 'today') {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    return { since: start.toISOString(), until: null };
-  } else if (activeRange === '7d') {
-    const start = new Date(now.getTime() - 7*24*60*60*1000);
-    return { since: start.toISOString(), until: null };
-  } else if (activeRange === '30d') {
-    const start = new Date(now.getTime() - 30*24*60*60*1000);
-    return { since: start.toISOString(), until: null };
-  }
-  return { since: null, until: null };
-}
-
-function buildQuery(extra={}) {
-  const range = getTimeRange();
-  const params = new URLSearchParams();
-  if (range.since) params.set('since', range.since);
-  if (range.until) params.set('until', range.until);
-  if (activeSource) params.set('source', activeSource);
-  for (const [k,v] of Object.entries(extra)) {
-    if (v != null) params.set(k, v);
-  }
-  const qs = params.toString();
-  return qs ? '?' + qs : '';
-}
-
-// Filter event listeners
-document.getElementById('timeFilter').addEventListener('click', (e) => {
-  const btn = e.target.closest('.filter-btn');
-  if (!btn) return;
-  document.querySelectorAll('#timeFilter .filter-btn').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
-  activeRange = btn.dataset.range;
-  refreshAll();
-});
-
-document.getElementById('sourceFilter').addEventListener('change', (e) => {
-  activeSource = e.target.value;
-  refreshAll();
-});
-
-// -- Charts --
-const chartDefaults = {
-  responsive: true,
-  maintainAspectRatio: false,
-  animation: { duration: 300 },
-  plugins: { legend: { labels: { color: '#888', boxWidth: 12, padding: 16, font: { size: 11 } } } },
-  scales: {
-    x: { ticks: { color: '#888', font: { size: 10 } }, grid: { color: '#2e2e2e' } },
-    y: { ticks: { color: '#888', font: { size: 10 } }, grid: { color: '#2e2e2e' }, beginAtZero: true },
-  },
+const RANGES = [['today', 'Today'], ['7d', '7D'], ['30d', '30D'], ['all', 'All']];
+const RANGE_DAYS = { today: 1, '7d': 7, '30d': 30 };
+const METRICS = {
+  co2: { name: 'CO2', of: (r) => r.co2_kg * 1000, text: (v) => mass(v) },
+  tokens: { name: 'Tokens', of: (r) => r.total_tokens, text: (v) => count(v) },
+  requests: { name: 'Requests', of: (r) => r.requests, text: (v) => v.toLocaleString() },
 };
-
-// Power chart
-const powerCtx = document.getElementById('powerChart').getContext('2d');
-const powerChart = new Chart(powerCtx, {
-  type: 'line',
-  data: {
-    labels: [],
-    datasets: [
-      { label: 'CPU (W)', data: [], borderColor: '#6bb3ff', backgroundColor: 'rgba(107,179,255,0.1)', borderWidth: 1.5, pointRadius: 0, fill: true, tension: 0.3 },
-      { label: 'GPU (W)', data: [], borderColor: '#bffb4f', backgroundColor: 'rgba(191,251,79,0.1)', borderWidth: 1.5, pointRadius: 0, fill: true, tension: 0.3 },
-      { label: 'Total (W)', data: [], borderColor: '#ff6b6b', backgroundColor: 'rgba(255,107,107,0.05)', borderWidth: 1.5, pointRadius: 0, fill: false, tension: 0.3, borderDash: [4,2] },
-    ],
-  },
-  options: {
-    ...chartDefaults,
-    plugins: { ...chartDefaults.plugins, title: { display: false } },
-    scales: {
-      ...chartDefaults.scales,
-      x: { ...chartDefaults.scales.x, display: true, ticks: { ...chartDefaults.scales.x.ticks, maxTicksLimit: 8 } },
-      y: { ...chartDefaults.scales.y, title: { display: true, text: 'Watts', color: '#888', font: { size: 10 } } },
-    },
-  },
-});
-
-// Daily chart
-const dailyCtx = document.getElementById('dailyChart').getContext('2d');
-const dailyChart = new Chart(dailyCtx, {
-  type: 'bar',
-  data: { labels: [], datasets: [] },
-  options: {
-    ...chartDefaults,
-    animation: false,
-    plugins: { ...chartDefaults.plugins, title: { display: false } },
-    scales: {
-      ...chartDefaults.scales,
-      x: { ...chartDefaults.scales.x, stacked: true },
-      y: { ...chartDefaults.scales.y, stacked: true, title: { display: true, text: 'g CO2', color: '#888', font: { size: 10 } } },
-    },
-  },
-});
-
-const SOURCE_COLORS = [
-  '#bffb4f', '#6bb3ff', '#ff6b6b', '#ffb432', '#c084fc',
-  '#34d399', '#f472b6', '#fbbf24', '#67e8f9', '#a78bfa',
+// Everyday comparisons for the chosen period; one is shown at a time.
+const COMPARISONS = [
+  ['km_driven', 'Same as driving', 'km'], ['coffee_cups', 'Same as making', 'coffees'],
+  ['smartphone_charges', 'Same as', 'phone charges'], ['streaming_hours', 'Same as streaming', 'hours'],
+  ['kettle_boils', 'Same as', 'kettle boils'], ['google_searches', 'Same as', 'web searches'],
+  ['laundry_loads', 'Same as', 'laundry loads'], ['beef_burgers', 'Same as', 'beef burgers'],
+  ['flights_la_nyc', 'Same as', 'LA-NYC flights'], ['trees_to_offset_yearly', 'A year of growth for', 'trees'],
 ];
 
-function getSourceColor(index) {
-  return SOURCE_COLORS[index % SOURCE_COLORS.length];
+// -- State --
+const state = {
+  view: '', range: 'today', source: '', model: '', page: 0, metric: 'co2', daily: 'chart',
+  sources: [], keyless: new Set(), colors: new Map(), models: [], year: [], today: null, history: [], balance: null, auto: null,
+  keys: [], keyDetail: null, keyId: null, keyScope: 'active', keyPage: 0, newKeyId: null, renaming: false, tick: 0,
+};
+const power = [];
+const charts = {};
+
+// -- Small helpers --
+const $ = (id) => document.getElementById(id);
+const all = (sel) => [...document.querySelectorAll(sel)];
+const put = (attr, text) => all(`[data-${attr}]`).forEach((el) => { el.textContent = text; });
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
-
-// -- Data refresh --
-async function loadSources() {
-  try {
-    const sources = await fetch('/carbon/sources').then(r => r.json());
-    const select = document.getElementById('sourceFilter');
-    const current = select.value;
-    select.innerHTML = '<option value="">All Sources</option>';
-    sources.forEach(s => {
-      const opt = document.createElement('option');
-      opt.value = s;
-      opt.textContent = s;
-      if (s === current) opt.selected = true;
-      select.appendChild(opt);
-    });
-  } catch(e) {}
+function safeUrl(u) {
+  try { const x = new URL(u); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch (e) { return ''; }
 }
-
-function toggleLiveChart() {
-  liveChartEnabled = !liveChartEnabled;
-  const btn = document.getElementById('liveToggle');
-  btn.textContent = liveChartEnabled ? 'Pause' : 'Resume';
-  btn.style.borderColor = liveChartEnabled ? '' : 'var(--primary)';
-  btn.style.color = liveChartEnabled ? '' : 'var(--primary)';
+function stored(name, allowed, fallback) {
+  const v = localStorage.getItem(name);
+  return allowed.includes(v) ? v : fallback;
 }
+const dot = (color) => `<i class="dot" style="background:${color}"></i>`;
 
-function updatePowerChart(live) {
-  if (!liveChartEnabled) return;
-
-  const now = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'});
-  const cpu = live.cpu_watts || 0;
-  const gpu = live.gpu_watts || 0;
-  const total = live.total_watts || 0;
-
-  powerChart.data.labels.push(now);
-  powerChart.data.datasets[0].data.push(cpu);
-  powerChart.data.datasets[1].data.push(gpu);
-  powerChart.data.datasets[2].data.push(total);
-
-  // Trim to max points
-  if (powerChart.data.labels.length > MAX_POWER_POINTS) {
-    powerChart.data.labels.shift();
-    powerChart.data.datasets.forEach(ds => ds.data.shift());
-  }
-
-  powerChart.update('none');
+// -- Formatting --
+const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+const count = (n) => compact.format(n || 0);
+function massParts(g) {
+  const a = Math.abs(g || 0);
+  if (a >= 999500) return [(a / 1e6).toFixed(1), 't'];
+  if (a >= 999.5) return [(a / 1000).toFixed(a >= 99950 ? 0 : a < 9995 ? 2 : 1), 'kg'];
+  if (a >= 9.95 || a === 0) return [a.toFixed(0), 'g'];
+  return [a >= 0.995 ? a.toFixed(1) : a < 0.005 ? '<0.01' : a.toFixed(2), 'g'];
 }
-
-// -- Daily breakdown: bar chart + heatmap --
-let _latestDaily = [];
-let _latestHeatmap = [];
-
-// Build query for heatmap: ignore time range, keep source filter only
-function buildHeatmapQuery() {
-  const params = new URLSearchParams();
-  // The grid draws 53 weeks; two extra days cover timezone edges.
-  const since = new Date(Date.now() - (HEATMAP_WEEKS * HEATMAP_DAYS + 2) * 86400000);
-  params.set('since', since.toISOString());
-  if (activeSource) params.set('source', activeSource);
-  const qs = params.toString();
-  return qs ? '?' + qs : '';
+const mass = (g) => massParts(g).join(' ');
+// One request is often a few milligrams, so tables of requests keep 3 decimals.
+const requestMass = (g) => (g >= 100 ? mass(g) : g > 0 && g < 0.0005 ? '<0.001 g' : `${g.toFixed(3)} g`);
+// For round amounts: "2 kg", not "2.00 kg".
+const tidy = (s) => s.replace(/(\.\d*?)0+(?= |$)/, '$1').replace(/\.(?= |$)/, '');
+function energyParts(kwh) {
+  if (kwh >= 0.1) return [kwh >= 99.95 ? kwh.toFixed(0) : kwh.toFixed(kwh < 1 ? 2 : 1), 'kWh'];
+  return [(kwh * 1000).toFixed(kwh * 1000 >= 9.95 || !kwh ? 0 : 1), 'Wh'];
 }
-
-function getDailyView() { return localStorage.getItem('dailyView') === 'heatmap' ? 'heatmap' : 'chart'; }
-function getHeatmapMetric() { return localStorage.getItem('heatmapMetric') || 'co2'; }
-
-function applyDailyViewUI() {
-  const view = getDailyView();
-  document.getElementById('dailyChartCard').style.display = view === 'chart' ? '' : 'none';
-  document.getElementById('heatmapCard').style.display = view === 'heatmap' ? '' : 'none';
-  document.getElementById('dailyViewToggle').textContent = view === 'chart' ? 'Heatmap' : 'Bar chart';
-  document.getElementById('heatmapMetric').style.display = view === 'heatmap' ? '' : 'none';
-  document.getElementById('heatmapMetric').value = getHeatmapMetric();
-}
-
-function toggleDailyView() {
-  localStorage.setItem('dailyView', getDailyView() === 'chart' ? 'heatmap' : 'chart');
-  applyDailyViewUI();
-  renderDaily();
-}
-
-function updateDailyView() {
-  localStorage.setItem('heatmapMetric', document.getElementById('heatmapMetric').value);
-  renderDaily();
-}
-
-function renderDaily() {
-  if (getDailyView() === 'heatmap') renderHeatmap(_latestHeatmap, getHeatmapMetric());
-  else renderDailyBarChart(_latestDaily);
-}
-
-function renderDailyBarChart(dailyData) {
-  // Group by date, split by source
-  const dateMap = {};
-  const sourceSet = new Set();
-
-  dailyData.forEach(row => {
-    const date = row.date || 'unknown';
-    const source = row.source || 'unknown';
-    sourceSet.add(source);
-    if (!dateMap[date]) dateMap[date] = {};
-    dateMap[date][source] = (row.co2_kg || 0) * 1000; // convert to grams
-  });
-
-  const dates = Object.keys(dateMap).sort();
-  const sources = Array.from(sourceSet).sort();
-
-  dailyChart.data.labels = dates;
-  dailyChart.data.datasets = sources.map((source, i) => ({
-    label: source,
-    data: dates.map(d => dateMap[d][source] || 0),
-    backgroundColor: getSourceColor(i) + '88',
-    borderColor: getSourceColor(i),
-    borderWidth: 1,
-    borderRadius: 3,
-  }));
-
-  dailyChart.update('none');
-}
-
-// YYYY-MM-DD for a Date in the browser's own timezone. toISOString() would
-// convert to UTC first and shift the day for anyone east of Greenwich.
-function localDateKey(d) {
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-
-// Aggregate daily data by date for the heatmap (collapses sources)
-function aggregateByDate(dailyData, metric) {
-  const m = {};
-  dailyData.forEach(row => {
-    const date = row.date;
-    if (!date) return;
-    let v = 0;
-    if (metric === 'co2') v = (row.co2_kg || 0) * 1000;       // grams
-    else if (metric === 'tokens') v = row.total_tokens || 0;
-    else v = row.requests || 0;
-    m[date] = (m[date] || 0) + v;
-  });
-  return m;
-}
-
-function fmtMetric(v, metric) {
-  if (metric === 'co2') return fmt(v, 2) + ' g';
-  if (metric === 'tokens') return v.toLocaleString();
-  return String(v);
-}
-
-function metricLabel(metric) {
-  return metric === 'co2' ? 'CO2' : metric === 'tokens' ? 'tokens' : 'requests';
-}
-
-const HEATMAP_WEEKS = 53;
-const HEATMAP_DAYS = 7;
-const CELL = 11;
-const CELL_GAP = 3;
-
-function renderHeatmap(dailyData, metric) {
-  const container = document.getElementById('heatmap');
-  if (!container) return;
-  const byDate = aggregateByDate(dailyData, metric);
-
-  // Build the past HEATMAP_WEEKS*7 days, ending with today, aligned so each column is a week (Sun-Sat).
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const end = new Date(today);
-  // Find the most recent Saturday (or today if Saturday) so the rightmost column is the current week
-  end.setDate(end.getDate() + (6 - end.getDay()));
-  const start = new Date(end);
-  start.setDate(start.getDate() - (HEATMAP_WEEKS * HEATMAP_DAYS - 1));
-
-  // Compute max for color scale
-  let max = 0;
-  for (let i = 0; i < HEATMAP_WEEKS * HEATMAP_DAYS; i++) {
-    const d = new Date(start);
-    d.setDate(d.getDate() + i);
-    if (d > today) continue;
-    const k = localDateKey(d);
-    if (byDate[k] > max) max = byDate[k];
-  }
-
-  // Color bucket: 0-4 based on log scale (so small values still show)
-  const bucket = (v) => {
-    if (v <= 0) return 0;
-    if (max <= 0) return 0;
-    const r = Math.log(1 + v) / Math.log(1 + max);
-    if (r < 0.25) return 1;
-    if (r < 0.5) return 2;
-    if (r < 0.75) return 3;
-    return 4;
-  };
-
-  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  const dayLabels = ['', 'Mon', '', 'Wed', '', 'Fri', ''];
-
-  const labelW = 28;
-  const monthH = 14;
-  const innerW = HEATMAP_WEEKS * (CELL + CELL_GAP);
-  const innerH = HEATMAP_DAYS * (CELL + CELL_GAP);
-  const w = labelW + innerW;
-  const h = monthH + innerH;
-
-  let svg = `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">`;
-
-  // Day-of-week labels
-  for (let r = 0; r < HEATMAP_DAYS; r++) {
-    if (!dayLabels[r]) continue;
-    const y = monthH + r * (CELL + CELL_GAP) + CELL - 2;
-    svg += `<text x="0" y="${y}" class="heatmap-axis">${dayLabels[r]}</text>`;
-  }
-
-  // Cells + month labels (label appears at first column of each new month,
-  // skipped when too close to the previous label to avoid overlap).
-  const MIN_LABEL_SPACING_PX = 30;
-  let lastMonth = -1;
-  let lastLabelX = -Infinity;
-  for (let col = 0; col < HEATMAP_WEEKS; col++) {
-    for (let row = 0; row < HEATMAP_DAYS; row++) {
-      const d = new Date(start);
-      d.setDate(d.getDate() + col * HEATMAP_DAYS + row);
-      const future = d > today;
-      const k = localDateKey(d);
-      const v = byDate[k] || 0;
-      const cls = future ? 'heatmap-cell heatmap-future' : `heatmap-cell heatmap-l${bucket(v)}`;
-      const x = labelW + col * (CELL + CELL_GAP);
-      const y = monthH + row * (CELL + CELL_GAP);
-      const tip = future ? '' : `${k}: ${fmtMetric(v, metric)}`;
-      svg += `<rect x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="2" class="${cls}">`;
-      if (tip) svg += `<title>${tip}</title>`;
-      svg += `</rect>`;
-
-      // Month label only on the first row of the column when the month changes
-      if (row === 0) {
-        const m = d.getMonth();
-        if (m !== lastMonth) {
-          if (x - lastLabelX >= MIN_LABEL_SPACING_PX) {
-            svg += `<text x="${x}" y="${monthH - 4}" class="heatmap-axis">${months[m]}</text>`;
-            lastLabelX = x;
-          }
-          lastMonth = m;
-        }
-      }
-    }
-  }
-
-  svg += '</svg>';
-  container.innerHTML = svg;
-}
-
-function updateDailyChart(dailyData) {
-  _latestDaily = dailyData || [];
-  renderDaily();
-}
-
-// -- Auto-offset --
-async function refreshAutoOffsetStatus() {
-  let s;
-  try {
-    const r = await fetch('/carbon/auto_offset');
-    s = await r.json();
-  } catch (e) {
-    return;
-  }
-  // Banner
-  const banner = document.getElementById('autoOffsetBanner');
-  const text = document.getElementById('autoOffsetBannerText');
-  if (s.cap_exceeded) {
-    const pendingG = (s.pending_grams || 0).toFixed(1);
-    const cap = (s.daily_cap_cents / 100).toFixed(2);
-    text.textContent = `Auto-offset hit $${cap} daily cap — ${pendingG} g of debt awaiting manual offset.`;
-    banner.style.display = '';
-  } else {
-    banner.style.display = 'none';
-  }
-  // Settings card (only visible when modal is open, but safe to update either way)
-  const cb = document.getElementById('autoOffsetEnabled');
-  if (cb) cb.checked = !!s.enabled;
-  const meta = document.getElementById('autoOffsetMeta');
-  if (meta) {
-    const spent = (s.today_spent_cents / 100).toFixed(2);
-    const cap = (s.daily_cap_cents / 100).toFixed(2);
-    meta.textContent = `Today: $${spent} / $${cap}`;
-  }
-}
-
-async function toggleAutoOffset() {
-  const cb = document.getElementById('autoOffsetEnabled');
-  const desired = cb.checked;
-  const key = getOffsetKey();
-  if (!key) { cb.checked = !desired; return; }
-  try {
-    const r = await adminFetch('/carbon/auto_offset/toggle', key, 'POST', {enabled: desired});
-    if (!r.ok) {
-      cb.checked = !desired;
-      const status = document.getElementById('offsetStatus');
-      if (status) {
-        status.textContent = 'Auto-offset toggle failed (auth?)';
-        status.style.color = 'var(--red)';
-      }
-      return;
-    }
-    refreshAutoOffsetStatus();
-  } catch (e) {
-    cb.checked = !desired;
-  }
-}
-
-// Equivalents carousel state
-let _carouselItems = [];
-let _carouselGreen = false;
-let _carouselColor = 'var(--muted)';
-
-// Build the carousel DOM once with empty placeholders. Subsequent refreshes only
-// update text/class on existing nodes, so scroll position and momentum aren't disturbed.
-function ensureCarouselDom() {
-  const track = document.getElementById('equivTrack');
-  const carousel = document.getElementById('equivCarousel');
-  if (!track || !carousel || !_carouselItems.length) return;
-  const needed = _carouselItems.length * 3;
-  if (track.children.length === needed) return;
-  const cell = `<div class="equiv">
-    <div class="equiv-icon"><span class="mdi"></span></div>
-    <div class="equiv-number"></div>
-    <div class="equiv-desc"></div>
-  </div>`;
-  track.innerHTML = cell.repeat(needed);
-  // Start centered in the middle copy so dragging either way has buffer
-  carousel.scrollLeft = track.scrollWidth / 3;
-}
-
-function renderCarousel() {
-  ensureCarouselDom();
-  const track = document.getElementById('equivTrack');
-  if (!track || !_carouselItems.length) return;
-  const n = _carouselItems.length;
-  for (let k = 0; k < track.children.length; k++) {
-    const item = _carouselItems[k % n];
-    const node = track.children[k];
-    const iconWrap = node.firstElementChild;
-    iconWrap.style.color = _carouselColor;
-    iconWrap.firstElementChild.className = 'mdi ' + item.icon;
-    node.children[1].textContent = fmtEq(item.val || 0);
-    node.children[2].textContent = _carouselGreen ? item.green : item.red;
-  }
-}
-
-function fmtEq(v) { return v < 0.01 && v > 0 ? '<0.01' : v >= 1000 ? (v/1000).toFixed(1)+'k' : fmt(v, v < 1 ? 2 : 1); }
-
-// Whether carbon intensity is dynamic (electricityMap configured); set by
-// refreshLive and read by refreshData to decide if the energy gauge shows.
-let _showEnergy = false;
-
-// Live power strip + chart. Cheap (reads the latest in-memory sample), so it
-// polls every few seconds.
-async function refreshLive() {
-  const live = await fetch('/carbon/live').then(r=>r.json()).catch(()=>null);
-  if (!live) return;
-
-  _showEnergy = live.dynamic_carbon_intensity || false;
-  document.getElementById('energyGauge').style.display = _showEnergy ? '' : 'none';
-  document.querySelector('.gauges').style.gap = _showEnergy ? '24px' : '64px';
-
-  document.getElementById('cpuW').textContent = fmt(live.cpu_watts,1) + 'W';
-  // An integrated GPU's power is part of the CPU package reading, not separate.
-  document.getElementById('gpuW').textContent =
-    live.gpu_method === 'in_cpu_package' ? 'in CPU' : fmt(live.gpu_watts,1) + 'W';
-  document.getElementById('totalW').textContent = fmt(live.total_watts,1) + 'W';
-  document.getElementById('pSource').textContent = `${live.power_source} (${live.cpu_method}/${live.gpu_method})`;
-  document.getElementById('activeR').textContent = live.active_requests || 0;
-  updatePowerChart(live);
-}
-
-// Everything backed by database queries. Polled slowly; also runs on filter
-// changes and the Refresh button.
-async function refreshData() {
-  const [summary, balance, daily, dailyAll, reqs, offsets] = await Promise.all([
-    fetch('/carbon/summary' + buildQuery()).then(r=>r.json()).catch(()=>({})),
-    fetch('/carbon/balance').then(r=>r.json()).catch(()=>({})),
-    fetch('/carbon/daily' + buildQuery()).then(r=>r.json()).catch(()=>[]),
-    fetch('/carbon/daily' + buildHeatmapQuery()).then(r=>r.json()).catch(()=>[]),
-    fetch('/carbon/requests' + buildQuery({limit:50})).then(r=>r.json()).catch(()=>[]),
-    fetch('/carbon/offsets?limit=20').then(r=>r.json()).catch(()=>[]),
-  ]);
-  // /carbon/summary already carries the equivalents for the same filters.
-  const equiv = summary.equivalents || {};
-  const showEnergy = _showEnergy;
-
-  // Gauges
-  const kwh = summary.total_energy_kwh || 0;
-  const co2 = summary.total_co2_grams || 0;
-  const totalReqs = summary.total_requests || 0;
-  const totalTokens = summary.total_tokens || 0;
-  if (showEnergy) {
-    document.getElementById('gEnergy').textContent = fmtShort(kwh);
-    setGauge('gaugeEnergy', logPct(kwh, 10));
-  }
-  document.getElementById('gEmissions').textContent = fmtShort(co2);
-  document.getElementById('gRequests').textContent = totalReqs;
-  document.getElementById('gTokens').textContent = fmtShort(totalTokens);
-  setGauge('gaugeEmissions', logPct(co2, 1000));
-  setGauge('gaugeRequests', logPct(totalReqs, 1000));
-  setGauge('gaugeTokens', logPct(totalTokens, 1000000));
-
-  // Equivalents carousel: red labels when in debt, green when carbon-negative
-  const isGreen = (balance.balance_grams || 0) <= 0 && (balance.total_offset_grams || 0) > 0;
-  const eqColor = isGreen ? 'var(--primary)' : 'var(--red)';
-  // When carbon-negative, equivalents represent the surplus offset (not emissions).
-  // All equivalents are linear in CO2 grams, so we scale by surplus/emitted.
-  const emittedG = summary.total_co2_grams || 0;
-  const surplusG = Math.abs(balance.balance_grams || 0);
-  const eqScale = isGreen && emittedG > 0 ? surplusG / emittedG : 1;
-  const scaleEq = (v) => (typeof v === 'number' ? v * eqScale : v);
-  const items = [
-    { icon: 'mdi-car', val: scaleEq(equiv.cars_per_year), green: 'cars off the road*', red: 'cars on the road*' },
-    { icon: 'mdi-home-lightning-bolt', val: scaleEq(equiv.homes_energy_per_year), green: 'homes energy offset*', red: 'homes energy equivalent*' },
-    { icon: 'mdi-airplane', val: scaleEq(equiv.flights_la_nyc), green: 'flights LA-NYC offset', red: 'flights LA-NYC equivalent' },
-    { icon: 'mdi-tree', val: scaleEq(equiv.trees_to_offset_yearly), green: 'trees/yr offset', red: 'trees/yr to neutralize' },
-    { icon: 'mdi-cellphone', val: scaleEq(equiv.smartphone_charges), green: 'phone charges offset', red: 'phone charges equivalent' },
-    { icon: 'mdi-magnify', val: scaleEq(equiv.google_searches), green: 'Google searches offset', red: 'Google searches equivalent' },
-    { icon: 'mdi-road-variant', val: scaleEq(equiv.km_driven), green: 'km not driven', red: 'km driven equivalent' },
-    { icon: 'mdi-television-play', val: scaleEq(equiv.streaming_hours), green: 'streaming hrs offset', red: 'streaming hrs equivalent' },
-    { icon: 'mdi-email', val: scaleEq(equiv.emails_sent), green: 'emails offset', red: 'emails equivalent' },
-    { icon: 'mdi-coffee', val: scaleEq(equiv.coffee_cups), green: 'coffees offset', red: 'coffees equivalent' },
-    { icon: 'mdi-kettle', val: scaleEq(equiv.kettle_boils), green: 'kettle boils offset', red: 'kettle boils equivalent' },
-    { icon: 'mdi-washing-machine', val: scaleEq(equiv.laundry_loads), green: 'laundry loads offset', red: 'laundry loads equivalent' },
-    { icon: 'mdi-food-steak', val: scaleEq(equiv.beef_burgers), green: 'beef burgers offset', red: 'beef burgers equivalent' },
-    { icon: 'mdi-robot', val: scaleEq(equiv.chatgpt_queries), green: 'ChatGPT queries offset', red: 'ChatGPT queries equivalent' },
-  ];
-  _carouselItems = items;
-  _carouselGreen = isGreen;
-  _carouselColor = eqColor;
-  renderCarousel();
-
-  // Balance
-  const emitted = balance.total_co2_grams || 0;
-  const off = balance.total_offset_grams || 0;
-  const bal = balance.balance_grams || 0;
-  const trees = balance.trees_planted || 0;
-  const pct = emitted > 0 ? Math.min(100, (off / emitted) * 100) : 0;
-
-  const balBar = document.getElementById('balanceBar');
-  balBar.style.width = pct + '%';
-  balBar.className = 'balance-bar-fill' + (bal > 0 ? ' deficit' : '');
-
-  document.getElementById('balanceText').textContent =
-    bal > 0 ? `${fmt(bal,2)}g remaining debt`
-    : bal < 0 ? `Carbon negative (+${fmt(Math.abs(bal),2)}g surplus)`
-    : 'Net zero';
-  document.getElementById('balanceText').style.color = bal > 0 ? 'var(--red)' : 'var(--primary)';
-  document.getElementById('balanceLeft').textContent =
-    `${fmt(off,2)}g neutralized` + (trees > 0 ? ` | ${trees} trees` : '');
-  document.getElementById('balanceRight').textContent = `${fmt(pct,0)}% neutralized`;
-
-  // Daily chart (bar = filtered; heatmap = all-time, source-filtered only)
-  _latestHeatmap = dailyAll || [];
-  updateDailyChart(daily);
-
-  // Auto-offset banner + settings card
-  refreshAutoOffsetStatus();
-
-  // Daily table
-  const dTb = document.getElementById('dailyTb');
-  dTb.innerHTML = daily.length ? daily.slice(0,30).map(r => `<tr>
-    <td>${esc(r.date||'')}</td><td>${esc(r.source)}</td><td>${r.requests}</td>
-    <td>${(r.total_tokens||0).toLocaleString()}</td><td>${fmt(r.energy_kwh,4)}</td><td>${fmt(r.co2_kg,6)}</td>
-  </tr>`).join('') : '<tr><td colspan="6" style="color:var(--muted);text-align:center;">No data</td></tr>';
-
-  // Requests table
-  const rTb = document.getElementById('reqTb');
-  rTb.innerHTML = reqs.length ? reqs.map(r => `<tr>
-    <td>${fmtTime(r.timestamp)}</td><td>${esc(r.source)}</td><td>${esc(r.model)}</td>
-    <td>${r.tokens_in}</td><td>${r.tokens_out}</td><td>${fmtDur(r.duration_ms)}</td>
-    <td>${fmt(r.energy_joules/1000,2)}kJ</td><td>${fmt(r.co2_grams,4)}g</td><td>${srcTag(r.power_source)}</td>
-  </tr>`).join('') : '<tr><td colspan="9" style="color:var(--muted);text-align:center;">No data</td></tr>';
-
-  // Offsets table
-  const oTb = document.getElementById('offTb');
-  oTb.innerHTML = offsets.length ? offsets.map(r => `<tr>
-    <td>${fmtTime(r.timestamp)}</td><td>${esc(r.provider)}</td><td>${fmt(r.co2_grams_offset,2)}</td>
-    <td>${r.cost_cents ? '$'+(r.cost_cents/100).toFixed(2) : '--'}</td>
-    <td>${r.tree_count||'--'}</td>
-    <td>${r.certificate_url&&safeUrl(r.certificate_url) ? '<a href="'+esc(safeUrl(r.certificate_url))+'" target="_blank" rel="noopener" style="color:var(--primary);">View</a>' : '--'}</td>
-  </tr>`).join('') : '<tr><td colspan="6" style="color:var(--muted);text-align:center;">No offsets</td></tr>';
-}
-
-async function refreshAll() {
-  // Live first so the energy-gauge visibility is known before data renders.
-  await refreshLive();
-  await refreshData();
-}
-
-// The stored admin key, without prompting. Background loads (the 30s poll)
-// use this so a page without a key shows a locked state instead of a prompt.
-function storedOffsetKey() {
-  const key = localStorage.getItem('offset_api_key');
-  return key ? key.trim() : null;
-}
-
-function getOffsetKey() {
-  let key = localStorage.getItem('offset_api_key');
-  if (!key) {
-    key = prompt('Enter your offset API key:');
-    if (key) localStorage.setItem('offset_api_key', key.trim());
-  }
-  return key ? key.trim() : null;
-}
-
-// Call a management endpoint with the admin key. A 401 means the stored key
-// is wrong, so forget it and let the next action prompt for a new one.
-async function adminFetch(url, key, method, body) {
-  const headers = {'Authorization': 'Bearer ' + key};
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const r = await fetch(url, {
-    method, headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  if (r.status === 401) localStorage.removeItem('offset_api_key');
-  return r;
-}
-
-// -- API Keys management --
-const IDLE_THRESHOLD_DAYS = 30;
-const FRESH_THRESHOLD_HOURS = 24;
-let _apiKeyLabelsById = {};
-let _apiKeyById = {};            // id -> full key row, used by drilldown
-let _expandedKeyId = null;       // currently-open drilldown
-let _publicApiUrl = null;        // populated from /carbon/api_keys/_client_config
-let _newKeyToken = null;         // plaintext, lives only while reveal modal is open
-let _newKeyLabel = null;
-let _activeSnippet = 'curl';
-let _renamingKeyId = null;        // set during inline rename; skips polled re-renders
-
-function fmtDate(iso) {
-  if (!iso) return '--';
+const seconds = (ms) => (ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)}m ${Math.round((ms % 60000) / 1000)}s`);
+const money = (cents, currency = 'USD') => new Intl.NumberFormat('en-US', { style: 'currency', currency }).format((cents || 0) / 100);
+const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+function clock(iso) {
   const d = new Date(iso);
-  const today = new Date();
-  if (d.toDateString() === today.toDateString()) return fmtTime(iso);
-  return d.toLocaleDateString([], {month: 'short', day: 'numeric'});
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  if (d.toDateString() === new Date().toDateString()) return time;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+}
+const daysSince = (iso) => (iso ? (Date.now() - new Date(iso).getTime()) / 86400000 : Infinity);
+function ago(iso) {
+  if (!iso) return 'Never';
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 60) return 'Just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} hr ago`;
+  return `${plural(Math.floor(s / 86400), 'day')} ago`;
 }
 
-// Relative-time formatter scoped to dashboard sensibilities: anything older
-// than a couple weeks falls back to absolute date so the cards don't claim
-// "42d ago" for a year-old key.
-function fmtRel(iso) {
-  if (!iso) return 'never';
-  const ms = Date.now() - new Date(iso).getTime();
-  if (ms < 0) return 'just now';
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return s <= 5 ? 'just now' : s + 's ago';
-  const m = Math.floor(s / 60);
-  if (m < 60) return m + ' min ago';
-  const h = Math.floor(m / 60);
-  if (h < 24) return h + ' hr ago';
-  const d = Math.floor(h / 24);
-  if (d < 14) return d + 'd ago';
-  return fmtDate(iso);
+// -- Dates. Day keys are YYYY-MM-DD in the server's report timezone. --
+const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const fromKey = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); };
+const shiftDay = (k, n) => { const d = fromKey(k); d.setDate(d.getDate() + n); return dayKey(d); };
+const todayKey = () => (state.today ? state.today.date : dayKey(new Date()));
+const shortDay = (k) => fromKey(k).toLocaleDateString('en', { month: 'short', day: 'numeric' });
+function dayList(first, last) {
+  const out = [];
+  for (let k = first; k <= last; k = shiftDay(k, 1)) out.push(k);
+  return out;
 }
 
-function daysSince(iso) {
-  if (!iso) return Infinity;
-  return (Date.now() - new Date(iso).getTime()) / 86400000;
+// -- Fetching --
+let failures = 0;
+async function getJson(path, params = {}) {
+  const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== '' && v != null));
+  const r = await fetch(`/carbon/${path}${qs.size ? `?${qs}` : ''}`);
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return r.json();
 }
 
-function badgeFor(key) {
-  if (key.revoked_at) return '<span class="badge badge-revoked">Revoked</span>';
-  const createdDays = daysSince(key.created_at);
-  // Never-used keys: fresh if under the 24h grace window, otherwise idle
-  // based on creation age (not last_used_at, which is null).
-  if (!key.last_used_at) {
-    if (createdDays * 24 < FRESH_THRESHOLD_HOURS) {
-      return '<span class="badge badge-fresh">New</span>';
-    }
-    return `<span class="badge badge-idle">Unused ${Math.floor(createdDays)}d</span>`;
-  }
-  const usedDays = daysSince(key.last_used_at);
-  if (usedDays > IDLE_THRESHOLD_DAYS) {
-    return `<span class="badge badge-idle">Idle ${Math.floor(usedDays)}d</span>`;
-  }
-  return '<span class="badge badge-active">Active</span>';
+// The start of the chosen period: local midnight, so bars are whole days.
+function rangeStart() {
+  const days = RANGE_DAYS[state.range];
+  if (!days) return null;
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - (days - 1));
+  return d;
+}
+function filters(extra = {}) {
+  const start = rangeStart();
+  return { since: start ? start.toISOString() : '', source: state.source, ...extra };
 }
 
-// Build a sparkline path from the 7-day daily_series. Always renders something
-// (dotted baseline when there's no activity) so the card layout stays stable.
-function renderSparkline(series, w = 140, h = 26) {
-  if (!series || !series.length) {
-    return `<svg class="sparkline" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-      <line x1="0" y1="${h-2}" x2="${w}" y2="${h-2}" class="spark-empty"/></svg>`;
-  }
-  const max = Math.max(1, ...series.map(d => d.requests || 0));
-  const empty = series.every(d => (d.requests || 0) === 0);
-  if (empty) {
-    return `<svg class="sparkline" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-      <line x1="0" y1="${h-2}" x2="${w}" y2="${h-2}" class="spark-empty"/></svg>`;
-  }
-  const stepX = w / (series.length - 1 || 1);
-  const pad = 2;
-  const pts = series.map((d, i) => {
-    const x = i * stepX;
-    const y = h - pad - ((d.requests || 0) / max) * (h - pad * 2);
-    return [x, y];
-  });
-  const line = pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
-  const area = `M0,${h} L${line.slice(1)} L${w},${h} Z`;
-  return `<svg class="sparkline" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-    <path d="${area}" class="spark-area"/>
-    <path d="${line}" class="spark-line"/>
-  </svg>`;
+// The stored admin key, or null. Background loads use this and never prompt.
+const storedKey = () => (localStorage.getItem(ADMIN_KEY) || '').trim() || null;
+
+async function askAdminKey() {
+  const key = storedKey();
+  if (key) return key;
+  $('adminInput').value = '';
+  if (await openDialog('adminDialog') !== 'save') return null;
+  const entered = $('adminInput').value.trim();
+  $('adminInput').value = '';
+  if (entered) localStorage.setItem(ADMIN_KEY, entered);
+  return entered || null;
 }
 
-async function loadApiKeys() {
-  // Hold off the polled re-render while the user is mid-rename. Without this,
-  // the 30s setInterval would yank the input element out from under their cursor.
-  if (_renamingKeyId != null) return;
-  const showRevoked = document.getElementById('apiKeyShowRevoked').checked;
-  const grid = document.getElementById('apiKeysGrid');
-  const key = storedOffsetKey();
-  if (!key) { renderKeysLocked(grid); return; }
+// Call a management endpoint. Returns {ok, data, error}, or null if the user
+// declined to give a key. A 401 means the stored key is wrong, so forget it.
+async function admin(path, method = 'GET', body, { ask = true } = {}) {
+  const key = ask ? await askAdminKey() : storedKey();
+  if (!key) return null;
+  const headers = { Authorization: `Bearer ${key}` };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
   try {
-    const r = await adminFetch('/carbon/api_keys?include_revoked=' + showRevoked, key, 'GET');
-    if (r.status === 401 || r.status === 403) { renderKeysLocked(grid); return; }
-    if (!r.ok) throw new Error('list failed');
-    const keys = await r.json();
-    if (!keys.length) {
-      grid.innerHTML = '<div class="keys-empty">No keys yet. Click "New Key" to create one.</div>';
-      _apiKeyLabelsById = {};
-      _apiKeyById = {};
-      return;
+    const r = await fetch(`/carbon/${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const data = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      localStorage.removeItem(ADMIN_KEY);
+      return { ok: false, status: 401, error: 'That admin key was not accepted. Try again to enter a new one.' };
     }
-    _apiKeyLabelsById = {};
-    _apiKeyById = {};
-    grid.innerHTML = keys.map(k => {
-      _apiKeyLabelsById[k.id] = k.label;
-      _apiKeyById[k.id] = k;
-      return renderKeyCard(k);
-    }).join('');
-
-    // Hydrate per-card head stats (req count + sparkline) in parallel.
-    // Fire-and-forget so cards appear instantly; values fill in as they
-    // arrive. Skip revoked keys -- their head stats are blanked by design.
-    keys.filter(k => !k.revoked_at).forEach(k => loadKeyStats(k.id));
-
-    // If a drilldown was open, re-expand it so periodic refresh doesn't slam it shut.
-    if (_expandedKeyId != null && _apiKeyById[_expandedKeyId]) {
-      const card = document.querySelector(`.key-card[data-key-id="${_expandedKeyId}"]`);
-      if (card) card.classList.add('expanded');
-      // loadKeyStats was already fired by the forEach above; expanded card's
-      // drilldown body will populate as part of that same fetch.
-    }
+    return { ok: r.ok, status: r.status, data, error: r.ok ? '' : (data.detail || data.message || `The server answered ${r.status}.`) };
   } catch (e) {
-    grid.innerHTML = '<div class="keys-empty" style="color:var(--red);">Failed to load API keys.</div>';
+    return { ok: false, status: 0, error: 'Could not reach the server.' };
   }
 }
 
-// Listing keys needs the admin key. Ask for it only when the user clicks.
-function renderKeysLocked(grid) {
-  _apiKeyLabelsById = {};
-  _apiKeyById = {};
-  grid.innerHTML = `<div class="keys-empty">Enter the admin key to view API keys.
-    <div style="margin-top:8px;"><button class="btn" style="font-size:0.72rem;padding:4px 10px;" onclick="unlockApiKeys()">Unlock</button></div></div>`;
+// -- Messages and dialogs --
+let toastTimer;
+function toast(text, bad = false) {
+  const el = $('toast');
+  el.textContent = text;
+  el.classList.toggle('bad', bad);
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, bad ? 7000 : 4000);
+}
+// Resolves with the dialog's return value ('' when cancelled or closed).
+function openDialog(id) {
+  const el = $(id);
+  el.returnValue = '';
+  el.showModal();
+  return new Promise((resolve) => el.addEventListener('close', () => resolve(el.returnValue), { once: true }));
+}
+async function confirmAction(title, text, yes) {
+  $('confirmTitle').textContent = title;
+  $('confirmText').textContent = text;
+  $('confirmYes').textContent = yes;
+  return await openDialog('confirmDialog') === 'yes';
+}
+async function copyText(text, button, from) {
+  try {
+    await navigator.clipboard.writeText(text);
+    const label = button.textContent;
+    if (label === 'Copied') return;
+    button.textContent = 'Copied';
+    setTimeout(() => { button.textContent = label; }, 1500);
+  } catch (e) {
+    // No clipboard access: select it so the user can copy by hand.
+    getSelection().selectAllChildren(from);
+  }
 }
 
-function unlockApiKeys() {
-  if (getOffsetKey()) loadApiKeys();
+// -- Source colors --
+// The sources with the most CO2 over 90 days get a color. The choice is saved,
+// so a source keeps its color for as long as it stays in that group.
+function assignColors() {
+  const since = shiftDay(todayKey(), -90);
+  const totals = {};
+  state.year.filter((r) => r.date >= since).forEach((r) => { totals[r.source] = (totals[r.source] || 0) + r.co2_kg; });
+  const top = Object.keys(totals).sort((a, b) => totals[b] - totals[a]).slice(0, SOURCE_COLORS.length);
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('sourceColors')) || {}; } catch (e) { /* start over */ }
+  const next = new Map();
+  const free = new Set(SOURCE_COLORS);
+  top.forEach((s) => { if (free.has(saved[s])) { next.set(s, saved[s]); free.delete(saved[s]); } });
+  top.forEach((s) => { if (!next.has(s)) { const c = [...free][0]; next.set(s, c); free.delete(c); } });
+  localStorage.setItem('sourceColors', JSON.stringify(Object.fromEntries(next)));
+  // Fixed drawing order, so stacks do not reshuffle either.
+  state.colors = new Map([...next].sort((a, b) => SOURCE_COLORS.indexOf(a[1]) - SOURCE_COLORS.indexOf(b[1])));
+}
+const noKeyTag = (source) => (state.keyless.has(source) ? '<span class="tag">No key</span>' : '');
+const colorOf = (source) => state.colors.get(source) || OTHER_COLOR;
+
+function legend(id, items, shape = 'dot') {
+  $(id).innerHTML = items.map(([name, color]) => `<span><i class="${shape}" style="background:${color}"></i>${esc(name)}</span>`).join('');
 }
 
-function renderKeyCard(k) {
-  const revoked = !!k.revoked_at;
-  const used = daysSince(k.last_used_at);
-  const idleWarn = !revoked && used > IDLE_THRESHOLD_DAYS && isFinite(used)
-    ? `<div class="key-meta-item key-meta-warn"><i class="mdi mdi-alert-circle-outline"></i> consider revoking</div>`
-    : '';
-  const notes = k.notes
-    ? `<div class="key-notes">${esc(k.notes)}</div>`
-    : '';
-  return `<div class="key-card ${revoked ? 'revoked' : ''}" data-key-id="${k.id}">
-    <div class="key-card-head" onclick="toggleKeyCard(event, ${k.id})">
-      <div class="key-main">
-        <div class="key-row1">
-          <div class="key-label">${esc(k.label)}</div>
-          ${badgeFor(k)}
-        </div>
-        ${notes}
-        <div class="key-meta">
-          <div class="key-meta-item"><i class="mdi mdi-calendar-blank"></i> created ${fmtRel(k.created_at)}</div>
-          <div class="key-meta-item"><i class="mdi mdi-clock-outline"></i> last used <strong>${fmtRel(k.last_used_at)}</strong></div>
-          ${idleWarn}
-        </div>
-      </div>
-      <div class="key-stats">
-        <div class="key-stat-block" data-key-totals="${k.id}">
-          <div class="key-stat-row">
-            <div class="key-stat">
-              <div><span class="key-stat-num">--</span></div>
-              <div class="key-stat-label">7d req</div>
-            </div>
-          </div>
-          ${renderSparkline(null)}
-        </div>
-        ${revoked ? '' : '<div class="key-expand-arrow"><i class="mdi mdi-chevron-down"></i></div>'}
-      </div>
-    </div>
-    <div class="key-drilldown" id="drilldown-${k.id}"></div>
-  </div>`;
+// -- Charts --
+const GRID = { color: '#2b2b2b', drawTicks: false };
+const TICK_FONT = { size: 13 };
+function chartOptions(text, stacked) {
+  return {
+    responsive: true, maintainAspectRatio: false, animation: false,
+    interaction: { mode: 'index', intersect: false },
+    plugins: {
+      legend: { display: false },
+      tooltip: {
+        backgroundColor: '#101010', borderColor: '#454545', borderWidth: 1, padding: 12, boxPadding: 5, usePointStyle: true,
+        filter: (item) => item.parsed.y > 0,
+        itemSort: (a, b) => b.datasetIndex - a.datasetIndex,
+        callbacks: {
+          label: (item) => ` ${item.dataset.label}: ${text(item.parsed.y)}`,
+          footer: (items) => (stacked && items.length > 1 ? `Total: ${text(items.reduce((n, i) => n + i.parsed.y, 0))}` : ''),
+        },
+      },
+    },
+    scales: {
+      x: { stacked, grid: { display: false }, border: { color: '#333333' }, ticks: { color: MUTED, font: TICK_FONT, maxRotation: 0, autoSkipPadding: 14 } },
+      y: { stacked, beginAtZero: true, grid: GRID, border: { display: false }, ticks: { color: MUTED, font: TICK_FONT, padding: 8, maxTicksLimit: 5, callback: (v) => (v === 0 ? '0' : tidy(text(v))) } },
+    },
+  };
+}
+function drawChart(id, type, labels, datasets, options) {
+  if (charts[id]) {
+    Object.assign(charts[id], { options });
+    charts[id].data = { labels, datasets };
+    charts[id].update();
+  } else {
+    charts[id] = new Chart($(id), { type, data: { labels, datasets }, options });
+  }
 }
 
-async function toggleKeyCard(ev, keyId) {
-  const card = document.querySelector(`.key-card[data-key-id="${keyId}"]`);
-  if (!card || card.classList.contains('revoked')) return;
-  // Inline rename input shouldn't double as a toggle.
-  if (ev && ev.target && ev.target.closest('.key-rename-input')) return;
+// Stacked bars: one dataset per source, a gap between segments, and rounded
+// corners on whichever segment ends up on top of each bar.
+function stackedBars(id, days, rows, metric, { weekly = false } = {}) {
+  const map = state.colors;
+  const buckets = weekly ? [...new Set(days.map(weekStart))] : days;
+  const at = new Map(buckets.map((k, i) => [k, i]));
+  const series = new Map([...map.keys(), OTHER].map((s) => [s, Array(buckets.length).fill(0)]));
+  for (const r of rows) {
+    const i = at.get(weekly ? weekStart(r.date) : r.date);
+    if (i !== undefined) series.get(map.has(r.source) ? r.source : OTHER)[i] += metric.of(r);
+  }
+  const used = [...series].filter(([, data]) => data.some((v) => v > 0));
+  const top = buckets.map((_, i) => used.reduce((t, [, data], n) => (data[i] > 0 ? n : t), -1));
+  const datasets = used.map(([label, data], n) => ({
+    label, data, backgroundColor: colorOf(label), borderColor: CARD, borderSkipped: false,
+    borderWidth: (c) => ({ top: top[c.dataIndex] > n ? 2 : 0, right: 0, bottom: 0, left: 0 }),
+    borderRadius: (c) => (top[c.dataIndex] === n ? { topLeft: 4, topRight: 4 } : 0),
+    categoryPercentage: 0.94, barPercentage: 0.86, maxBarThickness: 64,
+  }));
+  const options = chartOptions(metric.text, true);
+  options.plugins.tooltip.callbacks.title = (items) => {
+    if (!items.length) return '';
+    const k = buckets[items[0].dataIndex];
+    return weekly ? `Week of ${shortDay(k)}` : fromKey(k).toLocaleDateString('en', { weekday: 'short', month: 'short', day: 'numeric' });
+  };
+  const last = buckets.length - 1;
+  options.scales.x.ticks.color = (c) => (c.index === last ? TEXT : MUTED);
+  options.scales.x.ticks.callback = (_, i) => {
+    if (weekly || i === 0 || buckets[i].endsWith('-01')) return shortDay(buckets[i]);
+    return String(fromKey(buckets[i]).getDate());
+  };
+  drawChart(id, 'bar', buckets, datasets, options);
+  return used.map(([s]) => [s, colorOf(s)]);
+}
+const weekStart = (k) => shiftDay(k, -((fromKey(k).getDay() + 6) % 7));
 
-  const isOpen = card.classList.contains('expanded');
-  // Close any other open card -- only one drilldown at a time keeps the page tidy.
-  document.querySelectorAll('.key-card.expanded').forEach(c => {
-    if (c !== card) c.classList.remove('expanded');
+function renderHeatmap(rows, metric) {
+  const CELL = 11; const GAP = 3; const LEFT = 30; const TOP = 16;
+  const totals = {};
+  rows.forEach((r) => { totals[r.date] = (totals[r.date] || 0) + metric.of(r); });
+  const today = todayKey();
+  // Columns are weeks from Sunday; the last column holds today.
+  const start = shiftDay(today, -fromKey(today).getDay() - 7 * (HEATMAP_WEEKS - 1));
+  const days = dayList(start, today);
+  const max = Math.max(0, ...days.map((k) => totals[k] || 0));
+  // Square root scale, so quiet days still show next to busy ones.
+  const level = (v) => (v <= 0 ? 0 : Math.ceil(4 * Math.sqrt(v / max)));
+  let svg = '';
+  let labelX = -Infinity;
+  let month = fromKey(start).getMonth();
+  days.forEach((k, i) => {
+    const x = LEFT + Math.floor(i / 7) * (CELL + GAP);
+    const y = TOP + (i % 7) * (CELL + GAP);
+    const v = totals[k] || 0;
+    svg += `<rect x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="2" class="h${level(v)}"><title>${shortDay(k)}: ${metric.text(v)}</title></rect>`;
+    const m = fromKey(k).getMonth();
+    if (i % 7 === 0 && m !== month) {
+      month = m;
+      if (x - labelX >= 30) { svg += `<text x="${x}" y="11">${fromKey(k).toLocaleDateString('en', { month: 'short' })}</text>`; labelX = x; }
+    }
   });
-  if (isOpen) {
-    card.classList.remove('expanded');
-    _expandedKeyId = null;
+  ['Mon', 'Wed', 'Fri'].forEach((d, i) => { svg += `<text x="0" y="${TOP + (1 + 2 * i) * (CELL + GAP) + 9}">${d}</text>`; });
+  const box = $('heatmap');
+  const first = !box.firstChild;
+  box.innerHTML = `<svg viewBox="0 0 ${LEFT + HEATMAP_WEEKS * (CELL + GAP)} ${TOP + 7 * (CELL + GAP)}" role="img" aria-label="${metric.name} per day over the past year">${svg}</svg>`;
+  if (first) box.scrollLeft = box.scrollWidth;   // newest weeks first on a phone
+}
+
+// -- Shared pieces --
+function kpis(id, items) {
+  $(id).innerHTML = items.map(([label, value, unit, note]) => `<div class="kpi"><div class="label">${esc(label)}</div>
+    <div class="value" title="${esc(value)}">${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ''}</div><div class="note">${esc(note)}</div></div>`).join('');
+}
+function barList(id, items, limit = 4) {
+  items = items.filter((i) => i.value > 0).sort((a, b) => b.value - a.value);
+  if (items.length > limit + 1) {
+    const rest = items.slice(limit);
+    items = [...items.slice(0, limit), { name: `${rest.length} more`, value: rest.reduce((n, i) => n + i.value, 0), color: items[0].color && OTHER_COLOR }];
+  }
+  const max = Math.max(...items.map((i) => i.value), 0);
+  $(id).innerHTML = items.length ? items.map((i) => `<div><div class="name">${i.color ? dot(i.color) : ''}<span title="${esc(i.name)}">${esc(i.name)}${i.tag || ''}</span><span>${mass(i.value)}</span></div>
+    <div class="track"><i style="width:${(i.value / max) * 100}%;background:${i.color || OTHER_COLOR}"></i></div></div>`).join('') : '<div class="muted">No requests in this period</div>';
+}
+const REQUEST_COLUMNS = '<tr><th>Time</th><th>Source</th><th class="wide">Model</th><th class="num wide">In</th><th class="num wide">Cached</th><th class="num wide">Out</th><th class="num wide">Duration</th><th class="num wide">Energy</th><th class="num">CO2</th></tr>';
+function requestRows(rows) {
+  if (!rows.length) return '<tr><td class="none" colspan="9">No requests in this period</td></tr>';
+  return rows.map((r) => `<tr><td title="${esc(new Date(r.timestamp).toLocaleString())}">${clock(r.timestamp)}</td>
+    <td>${dot(colorOf(r.source))}${esc(r.source)}${noKeyTag(r.source)}<span class="sub">${esc(r.model)}, ${seconds(r.duration_ms)}</span></td><td class="wide">${esc(r.model || '--')}</td>
+    <td class="num wide">${r.tokens_in.toLocaleString()}</td><td class="num wide">${r.cached_tokens ? r.cached_tokens.toLocaleString() : '--'}</td><td class="num wide">${r.tokens_out.toLocaleString()}</td>
+    <td class="num wide">${seconds(r.duration_ms)}</td><td class="num wide" title="Power: ${esc(r.power_source)}">${r.power_source === 'measured' ? '' : '<span class="tag before">Estimated</span>'}${(r.energy_joules / 1000).toFixed(2)} kJ</td><td class="num">${requestMass(r.co2_grams)}</td></tr>`).join('');
+}
+
+// -- Sidebar --
+async function loadLive() {
+  if (document.hidden) return;
+  let live;
+  try { live = await getJson('live'); } catch (e) { return; }
+  power.push(live.total_watts || 0);
+  if (power.length > POWER_POINTS) power.shift();
+  put('watts', Math.round(live.total_watts || 0));
+  put('cpu', `CPU ${Math.round(live.cpu_watts || 0)} W`);
+  // An integrated GPU's power is part of the CPU package reading, not separate.
+  put('gpu', live.gpu_method === 'in_cpu_package' ? 'includes GPU' : `GPU ${Math.round(live.gpu_watts || 0)} W`);
+  const n = live.active_requests || 0;
+  all('[data-active-requests]').forEach((el) => {
+    el.innerHTML = `<i class="live-dot" style="background:${n ? LIME : '#6a6a6a'}"></i>${n ? `${n} active` : 'Idle'}`;
+  });
+  const estimated = /tdp|estimat|none/i.test(`${live.power_source} ${live.cpu_method}`);
+  all('[data-power-note]').forEach((el) => { el.hidden = !estimated; el.textContent = 'Estimated from chip specs'; });
+  all('[data-power-card]').forEach((el) => { el.title = `Source: ${live.power_source} (CPU ${live.cpu_method}, GPU ${live.gpu_method})`; });
+  const max = Math.max(...power, 10) * 1.1;
+  const pts = power.map((w, i) => `${(200 - (power.length - 1 - i) * (200 / (POWER_POINTS - 1))).toFixed(1)},${(51 - (w / max) * 48).toFixed(1)}`);
+  const x0 = pts[0].split(',')[0];
+  all('[data-power-line]').forEach((el) => {
+    el.innerHTML = `<polygon points="${x0},52 ${pts.join(' ')} 200,52"/><polyline points="${pts.join(' ')}"/>`;
+  });
+}
+
+function renderBalance() {
+  const b = state.balance;
+  if (!b) return;
+  const debt = b.balance_grams || 0;
+  const [value, unit] = massParts(debt);
+  all('[data-balance-status]').forEach((el) => {
+    el.textContent = debt < 0 ? 'Carbon negative' : debt > 0 ? 'Carbon deficit' : 'Net zero';
+    el.classList.toggle('debt', debt > 0);
+  });
+  put('balance-value', value);
+  put('balance-caption', `${unit} ${debt < 0 ? 'ahead' : 'to offset'}`);
+  put('offset-mass', mass(b.total_offset_grams));
+  put('emitted-mass', mass(b.total_co2_grams));
+  const max = Math.max(b.total_offset_grams, b.total_co2_grams) || 1;
+  all('[data-offset-bar]').forEach((el) => { el.style.width = `${(b.total_offset_grams / max) * 100}%`; });
+  all('[data-emitted-bar]').forEach((el) => { el.style.width = `${(b.total_co2_grams / max) * 100}%`; });
+  const a = state.auto;
+  if (a) {
+    put('auto-note', a.enabled ? 'Auto-offset on' : 'Auto-offset off');
+    $('capBanner').hidden = !a.cap_exceeded;
+    $('capText').textContent = `Auto-offset reached its ${money(a.daily_cap_cents)} limit for today. ${mass(a.pending_grams)} is left to offset.`;
+  }
+}
+
+function fillFilters() {
+  const withKey = state.sources.filter((s) => !state.keyless.has(s));
+  all('[data-filter="source"]').forEach((el) => fillSelect(el, 'All sources', [['API keys', withKey], ['No key', [...state.keyless]]], state.source));
+  all('[data-filter="model"]').forEach((el) => fillSelect(el, 'All models', [['', state.models.map((m) => m.model).filter(Boolean).sort()]], state.model));
+}
+function fillSelect(el, none, groups, current) {
+  groups = groups.filter(([, values]) => values.length);
+  if (current && !groups.some(([, values]) => values.includes(current))) groups.push(['', [current]]);
+  const options = (values) => values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+  const html = `<option value="">${none}</option>${groups.map(([name, values]) => (name && groups.length > 1 ? `<optgroup label="${name}">${options(values)}</optgroup>` : options(values))).join('')}`;
+  if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
+  el.value = current;
+}
+
+// -- Loading --
+// Only the newest load may draw: a slow answer for old filters is dropped.
+let loadId = 0;
+async function load() {
+  const id = ++loadId;
+  const view = state.view;
+  try {
+    const [balance, auto, today, sources, keyless, year] = await Promise.all([
+      getJson('balance'), getJson('auto_offset'), getJson('today', { source: state.source }), getJson('sources'), getJson('sources/keyless'),
+      getJson('daily', { since: new Date(Date.now() - (HEATMAP_WEEKS * 7 + 2) * 86400000).toISOString() }),
+    ]);
+    if (id !== loadId) return;
+    Object.assign(state, { balance, auto, today, sources, keyless: new Set(keyless), year });
+    assignColors();
+    renderBalance();
+    const draw = await VIEWS[view].load();
+    if (id !== loadId) return;
+    fillFilters();
+    draw();
+    failures = 0;
+  } catch (e) {
+    console.error(e);
+    if (id === loadId) failures += 1;
+  }
+  $('offline').hidden = failures === 0;
+}
+
+// -- Overview --
+async function loadOverview() {
+  const start = rangeStart();
+  const previous = async () => {
+    if (!start || state.range === 'today') return null;
+    // The same stretch of time, one period earlier.
+    const back = (d) => { const p = new Date(d); p.setDate(p.getDate() - RANGE_DAYS[state.range]); return p; };
+    const first = state.year.reduce((m, r) => (r.date < m ? r.date : m), '9999');
+    if (first > dayKey(back(start))) return null;
+    return getJson('summary', { since: back(start).toISOString(), until: back(new Date()).toISOString(), source: state.source });
+  };
+  const [summary, before, models, recent, everything] = await Promise.all([
+    getJson('summary', filters()), previous(), getJson('models', filters()), getJson('requests', filters({ limit: 6 })),
+    state.range === 'all' ? getJson('daily') : null,
+  ]);
+  return () => drawOverview(summary, before, models, recent, everything);
+}
+function drawOverview(summary, before, models, recent, everything) {
+  state.models = state.model ? state.models : models;
+  const today = todayKey();
+  const mine = (rows) => (state.source ? rows.filter((r) => r.source === state.source) : rows);
+  const year = mine(state.year);
+  const usual = state.today.usual_by_now;
+  const isToday = state.range === 'today';
+  const grams = summary.total_co2_grams;
+  const days = RANGE_DAYS[state.range];
+
+  let note = '';
+  if (before && before.total_co2_grams > 0) {
+    const change = Math.round((grams / before.total_co2_grams - 1) * 100);
+    note = change === 0 ? `same as the ${days} days before` : change > 300 ? `up from ${mass(before.total_co2_grams)}` : `${Math.abs(change)}% ${change > 0 ? 'more' : 'less'} than before`;
+  }
+  const weekGrams = year.filter((r) => r.date > shiftDay(today, -7)).reduce((n, r) => n + r.co2_kg * 1000, 0);
+  const requestsToday = year.filter((r) => r.date === today).reduce((n, r) => n + r.requests, 0);
+  const inOut = summary.total_tokens ? Math.round((summary.total_tokens_in / summary.total_tokens) * 100) : null;
+  kpis('ovKpis', [
+    ['Today', ...massParts(state.today.co2_grams), usual == null ? '' : `usually ${mass(usual)} by now`],
+    isToday ? ['CO2, 7 days', ...massParts(weekGrams), '']
+      : [days ? `CO2, ${days} days` : 'CO2, all time', ...massParts(grams), note],
+    ['Energy', ...energyParts(summary.total_energy_kwh), summary.total_energy_kwh ? `${Math.round(grams / summary.total_energy_kwh)} g CO2 per kWh` : ''],
+    ['Requests', count(summary.total_requests), '', isToday ? (summary.total_requests ? `${requestMass(grams / summary.total_requests)} each` : '') : `${requestsToday.toLocaleString()} today`],
+    ['Tokens', count(summary.total_tokens), '', inOut == null ? '' : `${inOut}% in, ${100 - inOut}% out`],
+  ]);
+
+  // Daily chart. "Today" alone would be a single bar, so it gets the week.
+  const metric = METRICS[state.metric];
+  const heat = state.daily === 'heatmap';
+  const rows = everything ? mine(everything) : year;
+  const first = everything ? rows.reduce((m, r) => (r.date && r.date < m ? r.date : m), today) : shiftDay(today, -((days === 1 ? 7 : days) - 1));
+  const list = dayList(first, today);
+  const weekly = list.length > WEEKLY_AFTER_DAYS;
+  $('dailyTitle').textContent = heat ? `${metric.name}, past year` : `${metric.name} per ${weekly ? 'week' : 'day'}${isToday ? ', last 7 days' : ''}`;
+  $('dailyBox').hidden = heat;
+  $('heatBox').hidden = !heat;
+  $('dailyLegend').hidden = heat;
+  if (heat) renderHeatmap(year, metric);
+  else legend('dailyLegend', stackedBars('dailyChart', list, rows, metric, { weekly }));
+
+  const from = isToday ? today : first;
+  const bySource = {};
+  rows.filter((r) => r.date >= from).forEach((r) => { bySource[r.source] = (bySource[r.source] || 0) + r.co2_kg * 1000; });
+  barList('bySource', Object.entries(bySource).map(([name, value]) => ({ name, value, color: colorOf(name), tag: noKeyTag(name) })));
+  barList('byModel', models.map((m) => ({ name: m.model || 'Unknown', value: m.co2_grams })), 3);
+
+  const fits = COMPARISONS.filter(([k]) => { const v = (summary.equivalents || {})[k]; return v >= 1 && v < 100000; });
+  if (fits.length) {
+    const [k, label, unit] = fits[state.tick % fits.length];
+    const v = summary.equivalents[k];
+    $('equivLabel').textContent = label;
+    $('equivValue').textContent = `${v < 10 ? v.toFixed(1) : count(v)} ${unit}`;
+  } else { $('equivLabel').textContent = ''; $('equivValue').textContent = ''; }
+  $('recentRows').innerHTML = requestRows(recent);
+}
+
+// -- Requests --
+async function loadRequests() {
+  const [summary, models, rows] = await Promise.all([
+    getJson('summary', filters({ model: state.model })), getJson('models', filters()),
+    getJson('requests', filters({ model: state.model, limit: PAGE_SIZE, offset: state.page * PAGE_SIZE })),
+  ]);
+  return () => {
+    state.models = models;
+    const n = summary.total_requests;
+    const prompt = summary.total_tokens_in + summary.total_cached_tokens;
+    kpis('reqKpis', [
+      ['Requests', count(n), '', n && RANGE_DAYS[state.range] > 1 ? `${count(n / RANGE_DAYS[state.range])} a day` : ''],
+      ['Average CO2', ...requestMass(n ? summary.total_co2_grams / n : 0).split(' '), 'per request'],
+      ['Average time', ...(n ? seconds(summary.avg_duration_ms) : '0 s').split(/ (?=m?s$)/), 'per request'],
+      ['Tokens out', count(summary.total_tokens_out), '', `${count(summary.total_tokens_in)} in`],
+      ['From cache', prompt ? `${Math.round((summary.total_cached_tokens / prompt) * 100)}%` : '--', '', prompt ? `${count(summary.total_cached_tokens)} prompt tokens` : ''],
+    ]);
+    $('reqRows').innerHTML = requestRows(rows);
+    const start = state.page * PAGE_SIZE;
+    $('pageInfo').textContent = rows.length ? `${(start + 1).toLocaleString()} to ${(start + rows.length).toLocaleString()} of ${n.toLocaleString()}` : '';
+    document.querySelector('[data-action="page-prev"]').disabled = state.page === 0;
+    document.querySelector('[data-action="page-next"]').disabled = start + rows.length >= n;
+  };
+}
+
+// -- Offsets --
+async function loadOffsets() {
+  const [history, offsets] = await Promise.all([getJson('history'), getJson('offsets', { limit: 1000 })]);
+  return () => {
+    state.history = history;
+    const b = state.balance;
+    const debt = b.balance_grams;
+    // Pace: the last 30 full days, or as many as there are.
+    const full = history.slice(0, -1);
+    const span = Math.min(30, full.length);
+    const at = full.length - 1 - span;
+    const pace = span ? (full[full.length - 1].emitted_grams - (at >= 0 ? full[at].emitted_grams : 0)) / span : 0;
+    const last = offsets[0];
+    const paid = offsets.filter((o) => o.cost_cents > 0);
+    const spent = paid.reduce((n, o) => n + o.cost_cents, 0);
+    const paidKg = paid.reduce((n, o) => n + o.co2_grams_offset, 0) / 1000;
+    const currency = paid.length ? paid[0].currency : 'USD';
+    kpis('offKpis', [
+      last ? ['Last purchase', ...massParts(last.co2_grams_offset), `${shortDay(dayKey(new Date(last.timestamp)))}, ${providerName(last.provider)}`] : ['Last purchase', 'None', '', ''],
+      debt < 0 ? ['Covers you for', pace > 0 ? count(Math.floor(-debt / pace)) : '--', pace > 0 ? 'days' : '', pace > 0 ? `at ${mass(pace)} a day` : 'no recent use']
+        : ['Left to offset', ...massParts(debt), pace > 0 ? `growing ${mass(pace)} a day` : ''],
+      ['Total offset', ...massParts(b.total_offset_grams), plural(offsets.length, 'purchase')],
+      ['Total spent', money(spent, currency), '', paidKg ? `${money(spent / paidKg, currency)} per kg` : ''],
+    ]);
+    legend('histLegend', [[`Offset ${mass(b.total_offset_grams)}`, LIME], [`Emitted ${mass(b.total_co2_grams)}`, MUTED]], 'line');
+    drawHistory(history);
+    drawPurchases(offsets);
+    drawAuto();
+    if (!$('buyAmount').value) setAmount(debt > 0 ? Math.max(1, Math.ceil(debt / 1000)) : 1);
+  };
+}
+const providerName = (p) => ({ cnaught: 'CNaught', 'tree-nation': 'Tree-Nation' })[p] || p;
+function drawHistory(history) {
+  const line = (label, key, color, extra) => ({ label, data: history.map((h) => h[key]), borderColor: color, borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, pointHoverBackgroundColor: color, ...extra });
+  const options = chartOptions(mass, false);
+  options.scales.x.ticks.callback = (_, i) => shortDay(history[i].date);
+  options.scales.x.ticks.maxTicksLimit = 8;
+  options.plugins.tooltip.callbacks.title = (items) => (items.length ? shortDay(history[items[0].dataIndex].date) : '');
+  drawChart('histChart', 'line', history.map((h) => h.date), [
+    line('Emitted', 'emitted_grams', MUTED),
+    line('Offset', 'offset_grams', LIME, { stepped: 'before', fill: { target: 0, above: 'rgba(191,251,79,0.09)', below: 'rgba(255,138,138,0.12)' } }),
+  ], options);
+}
+function drawPurchases(offsets) {
+  const trees = offsets.some((o) => o.tree_count);
+  $('offHead').innerHTML = `<tr><th>Date</th><th>Provider</th><th class="num">CO2</th>${trees ? '<th class="num wide">Trees</th>' : ''}<th class="num">Cost</th><th class="num wide">Certificate</th></tr>`;
+  $('offRows').innerHTML = offsets.length ? offsets.map((o) => {
+    const url = safeUrl(o.certificate_url);
+    const link = url ? `<a class="link" href="${esc(url)}" target="_blank" rel="noopener">View</a>` : '';
+    return `<tr><td>${new Date(o.timestamp).toLocaleDateString('en', { month: 'short', day: 'numeric', year: 'numeric' })}</td>
+      <td>${esc(providerName(o.provider))}${o.is_auto ? '<span class="tag">Auto</span>' : ''}${link ? `<span class="sub">${link.replace('View', 'Certificate')}</span>` : ''}</td>
+      <td class="num">${mass(o.co2_grams_offset)}</td>${trees ? `<td class="num wide">${o.tree_count || '--'}</td>` : ''}
+      <td class="num">${o.cost_cents ? money(o.cost_cents, o.currency) : 'Pre-funded'}</td><td class="num wide">${link || '--'}</td></tr>`;
+  }).join('') : `<tr><td class="none" colspan="6">No offsets bought yet</td></tr>`;
+}
+function drawAuto() {
+  const a = state.auto;
+  if (!a) return;
+  $('autoSwitch').setAttribute('aria-checked', a.enabled);
+  $('autoCap').textContent = money(a.daily_cap_cents);
+  $('autoSpent').textContent = money(a.today_spent_cents);
+  const hours = Math.round(a.check_interval_s / 3600);
+  $('autoHelp').textContent = `Checks ${hours === 24 ? 'once a day' : `every ${plural(Math.max(1, hours), 'hour')}`} and buys once you are at least ${tidy(mass(a.min_purchase_grams))} behind, up to the daily limit.`;
+}
+
+let quote = null;
+let quoteTimer;
+let quoteId = 0;
+function setAmount(kg) { $('buyAmount').value = kg; amountChanged(); }
+function amountChanged() {
+  const kg = parseFloat($('buyAmount').value);
+  all('#buyPresets button').forEach((b) => b.setAttribute('aria-pressed', Number(b.dataset.kg) === kg));
+  quote = null;
+  quoteId += 1;
+  $('buyBtn').disabled = true;
+  $('buyBtn').textContent = 'Buy';
+  clearTimeout(quoteTimer);
+  if (!(kg > 0)) { $('quoteBox').innerHTML = '<span class="muted">Enter an amount to see the price</span>'; return; }
+  $('quoteBox').innerHTML = '<span class="muted">Getting the price...</span>';
+  quoteTimer = setTimeout(() => fetchQuote(kg), 350);
+}
+async function fetchQuote(kg) {
+  const id = quoteId;
+  let quotes = [];
+  try { quotes = (await getJson('quote', { co2_grams: kg * 1000 })).quotes || []; } catch (e) { /* shown below */ }
+  if (id !== quoteId) return;
+  if (!quotes.length) {
+    $('quoteBox').innerHTML = '<span class="error">No price available. Check the offset provider settings on the server.</span>';
     return;
   }
-  card.classList.add('expanded');
-  _expandedKeyId = keyId;
-  await loadKeyStats(keyId);
+  const grams = quotes.reduce((n, q) => n + q.co2_grams, 0);
+  const cents = quotes.reduce((n, q) => n + q.cost_cents, 0);
+  const cost = cents ? money(cents, quotes.find((q) => q.cost_cents).currency) : 'Pre-funded';
+  quote = { kg, grams, cost, cents };
+  const after = (state.balance ? state.balance.balance_grams : 0) - grams;
+  const fact = (a, b) => `<div class="row"><span class="muted">${a}</span><span>${esc(b)}</span></div>`;
+  $('quoteBox').innerHTML = fact('Provider', quotes.map((q) => providerName(q.provider)).join(' + '))
+    + (Math.round(grams) !== Math.round(kg * 1000) ? fact('You get', tidy(mass(grams))) : '')
+    + fact('Estimated cost', cost) + fact('Balance after', `${mass(after)} ${after < 0 ? 'ahead' : 'to offset'}`);
+  $('buyBtn').textContent = cents ? `Buy ${tidy(mass(grams))} for ${cost}` : `Offset ${tidy(mass(grams))}`;
+  $('buyBtn').disabled = false;
 }
-
-async function loadKeyStats(keyId) {
-  const totalsBlock = document.querySelector(`[data-key-totals="${keyId}"]`);
-  const drill = document.getElementById('drilldown-' + keyId);
-  if (!drill) return;
-  drill.innerHTML = '<div class="keys-empty" style="padding:14px;">Loading...</div>';
-  try {
-    const key = storedOffsetKey();
-    if (!key) throw new Error('no admin key');
-    const r = await adminFetch(`/carbon/api_keys/${keyId}/stats?range=7d`, key, 'GET');
-    if (!r.ok) throw new Error('stats fetch failed');
-    const s = await r.json();
-    const t = s.totals || {};
-
-    // Update the always-visible head stats (req count + sparkline) in place.
-    if (totalsBlock) {
-      totalsBlock.innerHTML = `
-        <div class="key-stat-row">
-          <div class="key-stat">
-            <div><span class="key-stat-num">${(t.total_requests || 0).toLocaleString()}</span></div>
-            <div class="key-stat-label">7d req</div>
-          </div>
-          <div class="key-stat">
-            <div><span class="key-stat-num">${fmt(t.total_co2_grams || 0, 2)}</span><span class="key-stat-unit">g CO2</span></div>
-            <div class="key-stat-label">7d</div>
-          </div>
-        </div>
-        ${renderSparkline(s.daily_series)}`;
-    }
-
-    // Drilldown: 4 mini-stats + recent requests slice.
-    const primaryRow = s.primary_model
-      ? `<div class="drilldown-subhead">primary model: <strong style="color:var(--text);">${esc(s.primary_model)}</strong></div>`
-      : '';
-    const reqsBody = (s.recent_requests || []).length
-      ? s.recent_requests.map(r => `<tr>
-          <td>${fmtRel(r.timestamp)}</td>
-          <td>${esc(r.model || '--')}</td>
-          <td>${r.tokens_in}</td>
-          <td>${r.tokens_out}</td>
-          <td>${fmtDur(r.duration_ms)}</td>
-          <td>${fmt(r.co2_grams, 4)}g</td>
-        </tr>`).join('')
-      : '<tr><td colspan="6" style="color:var(--muted);text-align:center;">No requests recorded for this key yet.</td></tr>';
-
-    drill.innerHTML = `
-      <div class="drilldown-actions">
-        <button class="btn" style="font-size:0.7rem;padding:3px 10px;" onclick="event.stopPropagation();startRename(${keyId})">Rename</button>
-        <button class="btn" style="font-size:0.7rem;padding:3px 10px;" onclick="event.stopPropagation();regenerateApiKey(${keyId})">Regenerate</button>
-        <button class="btn btn-danger" style="font-size:0.7rem;padding:3px 10px;" onclick="event.stopPropagation();revokeApiKey(${keyId})">Revoke</button>
-      </div>
-      <div class="drilldown-grid">
-        <div class="mini-stat">
-          <div class="mini-stat-num">${(t.total_requests || 0).toLocaleString()}</div>
-          <div class="mini-stat-label">Requests</div>
-        </div>
-        <div class="mini-stat">
-          <div class="mini-stat-num">${fmtShort(t.total_tokens || 0)}</div>
-          <div class="mini-stat-label">Tokens</div>
-        </div>
-        <div class="mini-stat">
-          <div class="mini-stat-num">${fmt(t.total_energy_kwh || 0, 4)}<small>kWh</small></div>
-          <div class="mini-stat-label">Energy</div>
-        </div>
-        <div class="mini-stat">
-          <div class="mini-stat-num">${fmt(t.total_co2_grams || 0, 2)}<small>g</small></div>
-          <div class="mini-stat-label">CO2</div>
-        </div>
-      </div>
-      ${primaryRow}
-      <div class="drilldown-subhead">Recent requests</div>
-      <table class="mini-table">
-        <thead><tr><th>When</th><th>Model</th><th>In</th><th>Out</th><th>Dur</th><th>CO2</th></tr></thead>
-        <tbody>${reqsBody}</tbody>
-      </table>`;
-  } catch (e) {
-    drill.innerHTML = '<div class="keys-empty" style="color:var(--red);padding:14px;">Failed to load stats.</div>';
+async function buyOffset() {
+  if (!quote) return;
+  const q = quote;
+  if (!await askAdminKey()) return;
+  if (!await confirmAction(`${q.cents ? 'Buy' : 'Offset'} ${tidy(mass(q.grams))}?`, q.cents ? `This charges about ${q.cost} to your offset provider account. It cannot be undone.` : 'This uses your pre-funded provider credit. It cannot be undone.', q.cents ? `Buy for ${q.cost}` : 'Offset')) return;
+  $('buyBtn').disabled = true;
+  $('buyBtn').textContent = 'Buying...';
+  const r = await admin(`offset?co2_grams=${q.kg * 1000}`, 'POST');
+  if (r && r.ok) {
+    const done = r.data.results || [];
+    toast(`Offset ${tidy(mass(done.reduce((n, x) => n + x.co2_grams, 0)))} for ${money(done.reduce((n, x) => n + x.cost_cents, 0))}`);
+    $('buyAmount').value = '';
+    load();
+  } else {
+    // An order can go through even when its answer is lost.
+    toast(r ? (r.status === 0 ? 'No answer from the server. Check the purchase history before trying again.' : r.error) : 'Nothing was bought.', true);
+    amountChanged();
   }
 }
+async function toggleAuto() {
+  const on = $('autoSwitch').getAttribute('aria-checked') !== 'true';
+  if (on && !await confirmAction('Turn on auto-offset?', `The server will buy offsets by itself whenever you fall behind, up to ${money(state.auto ? state.auto.daily_cap_cents : 0)} a day. If you are behind now, it buys right away.`, 'Turn on')) return;
+  const r = await admin('auto_offset/toggle', 'POST', { enabled: on });
+  if (!r) return;
+  if (!r.ok) { toast(r.error, true); return; }
+  state.auto = r.data;
+  drawAuto();
+  renderBalance();
+  toast(on ? 'Auto-offset is on' : 'Auto-offset is off');
+}
 
-function startRename(keyId) {
-  const card = document.querySelector(`.key-card[data-key-id="${keyId}"]`);
-  if (!card) return;
-  const labelEl = card.querySelector('.key-label');
-  const current = _apiKeyLabelsById[keyId] || '';
-  // Replace label text with an input that submits on Enter / blur.
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.value = current;
-  input.maxLength = 64;
-  input.className = 'key-rename-input';
-  _renamingKeyId = keyId;
-  let committed = false;
-  const finish = () => { _renamingKeyId = null; };
-  const commit = async () => {
-    if (committed) return; committed = true;
-    const newLabel = input.value.trim();
-    if (!newLabel || newLabel === current) {
-      labelEl.textContent = current;
-      finish();
-      return;
+// -- API keys --
+const KEY_SCOPES = { active: 'Active', revoked: 'Revoked' };
+function keyStatus(k) {
+  if (k.revoked_at) return ['Revoked', '#6a6a6a', false];
+  const idle = daysSince(k.last_used_at || k.created_at);
+  if (!k.last_used_at) return idle * 24 < NEW_KEY_HOURS ? ['New', SOURCE_COLORS[0], false] : ['Unused', '#ffb432', idle > IDLE_DAYS];
+  return idle > IDLE_DAYS ? ['Idle', '#ffb432', true] : ['Active', LIME, false];
+}
+const statusText = (k) => { const [name, color] = keyStatus(k); return `<i class="live-dot" style="background:${color}"></i>${name}`; };
+
+async function loadKeys() {
+  const locked = (text, action, label) => () => {
+    state.keys = [];
+    $('keysBody').hidden = true;
+    $('keyActions').hidden = action === 'unlock';
+    $('keysMessage').hidden = false;
+    $('keysMessage').innerHTML = `<p>${esc(text)}</p>${action ? `<button class="btn primary" type="button" data-action="${action}">${label}</button>` : ''}`;
+  };
+  const r = await admin('api_keys?include_revoked=true', 'GET', undefined, { ask: false });
+  if (!r) return locked('Enter the admin key to see and manage API keys.', 'unlock', 'Unlock');
+  if (r.status === 401) return locked('That admin key was not accepted.', 'unlock', 'Try again');
+  if (r.status === 403) return locked(r.error);
+  if (!r.ok) throw new Error(r.error);
+  const keys = r.data;
+  if (!keys.length) return locked('No API keys yet.', 'new-key', 'Create the first key');
+  // Usage by name comes from the daily totals; only the open key needs a call.
+  const wanted = pickKey(keys);
+  const detail = wanted && await fetchKeyDetail(wanted);
+  return () => {
+    state.keys = keys;
+    state.keyDetail = detail;
+    $('keysMessage').hidden = true;
+    $('keyActions').hidden = false;
+    $('keysBody').hidden = false;
+    drawKeys();
+  };
+}
+// The keys of the chosen list, or, while searching, every key that matches.
+function listKeys(keys) {
+  const scopeOf = (k) => (k.revoked_at ? 'revoked' : 'active');
+  const search = $('keySearch');
+  search.hidden = keys.length <= SEARCH_ABOVE;
+  const text = search.hidden ? '' : search.value.trim().toLowerCase();
+  const list = keys.filter((k) => (text ? `${k.label} ${k.notes}`.toLowerCase().includes(text) : scopeOf(k) === state.keyScope)).sort(byUse);
+  state.keyPage = Math.max(0, Math.min(state.keyPage, Math.ceil(list.length / KEYS_PER_PAGE) - 1));
+  const start = state.keyPage * KEYS_PER_PAGE;
+  const n = (scope) => keys.filter((k) => scopeOf(k) === scope).length;
+  return { list, start, page: list.slice(start, start + KEYS_PER_PAGE), searching: Boolean(text), counts: { active: n('active'), revoked: n('revoked') } };
+}
+// Keep the open key while it is on the page shown; otherwise open the first.
+function pickKey(keys) {
+  if (state.newKeyId) {
+    const at = listKeys(keys).list.findIndex((k) => k.id === state.newKeyId);
+    if (at >= 0) { state.keyPage = Math.floor(at / KEYS_PER_PAGE); state.keyId = state.newKeyId; }
+    state.newKeyId = null;
+  }
+  const { page } = listKeys(keys);
+  if (!page.some((k) => k.id === state.keyId)) {
+    state.keyId = page.length ? page[0].id : null;
+    state.renaming = false;
+    $('keysBody').classList.remove('detail-open');
+  }
+  return state.keyId;
+}
+async function fetchKeyDetail(id) {
+  const r = await admin(`api_keys/${id}/stats`, 'GET', undefined, { ask: false });
+  return r && r.ok ? { id, ...r.data } : null;
+}
+// The last 7 days of one source, whole days, zero-filled.
+function weekOf(source) {
+  const days = dayList(shiftDay(todayKey(), -6), todayKey()).map((date) => ({ date, grams: 0 }));
+  const total = { days, requests: 0, tokens: 0, kwh: 0, grams: 0 };
+  state.year.forEach((r) => {
+    const day = r.source === source && days.find((d) => d.date === r.date);
+    if (!day) return;
+    day.grams += r.co2_kg * 1000;
+    total.requests += r.requests; total.tokens += r.total_tokens; total.kwh += r.energy_kwh; total.grams += r.co2_kg * 1000;
+  });
+  return total;
+}
+// Most used first; keys unused for IDLE_DAYS come last, so they fill later pages.
+function byUse(a, b) {
+  return Boolean(a.revoked_at) - Boolean(b.revoked_at) || keyStatus(a)[2] - keyStatus(b)[2] || weekOf(b.label).grams - weekOf(a.label).grams
+    || (b.last_used_at || '').localeCompare(a.last_used_at || '') || b.id - a.id;
+}
+function keyRow(k, created) {
+  const w = weekOf(k.label);
+  const color = colorOf(k.label);
+  const max = Math.max(...w.days.map((d) => d.grams));
+  const spark = max > 0 ? `<div class="spark">${w.days.map((d) => `<i style="height:${Math.round((d.grams / max) * 24)}px;background:${color}"></i>`).join('')}</div>` : '<span class="muted">No use</span>';
+  return `<tr data-key="${k.id}" class="${k.id === state.keyId ? 'selected' : ''} ${k.revoked_at ? 'revoked' : ''}">
+    <td><div class="key-name">${dot(color)}<div><button type="button" aria-pressed="${k.id === state.keyId}">${esc(k.label)}</button><div class="small muted">${esc(k.notes)}</div></div></div></td>
+    <td>${statusText(k)}</td><td class="wide muted">${ago(k.last_used_at)}</td><td class="wide">${created ? `<span class="muted">${ago(k.created_at)}</span>` : spark}</td>
+    <td class="num wide">${w.requests.toLocaleString()}</td><td class="num wide">${count(w.tokens)}</td><td class="num">${mass(w.grams)}</td></tr>`;
+}
+function drawKeys() {
+  const working = state.keys.filter((k) => !k.revoked_at);
+  const quiet = working.filter((k) => keyStatus(k)[2]);
+  // Usage is recorded by name, so keys that share a name share their numbers.
+  const labels = new Set(working.map((k) => k.label));
+  const weeks = [...new Set(working.map((k) => k.label))].map((name) => ({ name, ...weekOf(name) })).sort((a, b) => b.grams - a.grams);
+  const grams = weeks.reduce((n, w) => n + w.grams, 0);
+  const keyless = [...state.keyless].map((name) => ({ name, ...weekOf(name) })).filter((w) => w.requests).sort((a, b) => b.grams - a.grams || b.requests - a.requests);
+  const keylessCount = keyless.reduce((n, w) => n + w.requests, 0);
+  kpis('keyKpis', [
+    ['Working keys', String(working.length), '', quiet.length ? `${quiet.length} idle for ${IDLE_DAYS} days` : 'all in use'],
+    ['Requests, 7 days', count(weeks.reduce((n, w) => n + w.requests, 0)), '', keylessCount ? `and ${count(keylessCount)} without a key` : 'all keys'],
+    ['CO2, 7 days', ...massParts(grams), 'all keys'],
+    grams > 0 ? ['Most used', weeks[0].name, '', `${Math.round((weeks[0].grams / grams) * 100)}% of CO2`] : ['Most used', '--', '', 'no requests this week'],
+  ]);
+
+  const { list, start, page, searching, counts } = listKeys(state.keys);
+  const scopes = Object.entries(KEY_SCOPES).map(([value, name]) => `<option value="${value}">${name} (${counts[value]})</option>`).join('');
+  if ($('keyScope').dataset.html !== scopes) { $('keyScope').innerHTML = scopes; $('keyScope').dataset.html = scopes; }
+  $('keyScope').value = state.keyScope;
+  const created = !searching && state.keyScope === 'revoked';
+  $('keyUseHead').textContent = created ? 'Created' : '7 days';
+  $('keyRows').innerHTML = page.map((k) => keyRow(k, created)).join('')
+    || `<tr><td class="none" colspan="7">${searching ? 'No key matches' : `No ${state.keyScope} keys`}</td></tr>`;
+  $('keyPager').hidden = list.length <= KEYS_PER_PAGE;
+  $('keyPageInfo').textContent = `${start + 1} to ${start + page.length} of ${list.length}`;
+  document.querySelector('[data-action="keys-prev"]').disabled = start === 0;
+  document.querySelector('[data-action="keys-next"]').disabled = start + page.length >= list.length;
+  drawKeyDetail();
+
+  $('keyChartCard').hidden = state.keyScope !== 'active';
+  $('keylessCard').hidden = !keyless.length || state.keyScope !== 'active';
+  $('keylessRows').innerHTML = keyless.map((w) => `<tr><td>${dot(colorOf(w.name))}<button class="link plain" type="button" data-source="${esc(w.name)}">${esc(w.name)}</button></td>
+    <td class="num">${w.requests.toLocaleString()}</td><td class="num wide">${count(w.tokens)}</td><td class="num">${mass(w.grams)}</td></tr>`).join('');
+
+  if (state.keyScope !== 'active') return;
+  const today = todayKey();
+  legend('keyLegend', stackedBars('keyChart', dayList(shiftDay(today, -13), today), state.year.filter((r) => labels.has(r.source)), METRICS.co2));
+}
+function drawKeyDetail() {
+  const k = state.keys.find((x) => x.id === state.keyId);
+  $('keyDetail').hidden = !k;
+  if (!k || state.renaming) return;
+  const s = state.keyDetail && state.keyDetail.id === k.id ? state.keyDetail : null;
+  const w = weekOf(k.label);
+  const color = colorOf(k.label);
+  const stat = ([label, value, unit]) => `<div class="kpi"><div class="label">${label}</div><div class="value">${esc(value)}${unit ? `<small>${unit}</small>` : ''}</div></div>`;
+  const max = Math.max(...w.days.map((d) => d.grams));
+  const inKg = max >= 999.5;
+  const barText = (g) => (inKg ? (g / 1000).toFixed(1) : g === 0 || g >= 9.95 ? g.toFixed(0) : g < 0.05 ? '<0.1' : g.toFixed(1));
+  const week = w.days.map((d) => `<div><span>${barText(d.grams)}</span><i style="height:${max ? Math.round((d.grams / max) * 72) : 0}px;background:${color}"></i><span>${fromKey(d.date).toLocaleDateString('en', { weekday: 'narrow' })}</span></div>`).join('');
+  const recent = s ? s.recent_requests.slice(0, 4).map((r) => `<tr><td>${clock(r.timestamp)}</td><td class="num">${count(r.tokens_in)}</td><td class="num">${count(r.tokens_out)}</td><td class="num">${requestMass(r.co2_grams)}</td></tr>`).join('') : '';
+  const usage = w.requests ? `<div class="key-stats kpis">${[['Requests', w.requests.toLocaleString()], ['CO2', ...massParts(w.grams)], ['Tokens', count(w.tokens)], ['Energy', ...energyParts(w.kwh)]].map(stat).join('')}</div>
+      <hr><h3>CO2, last 7 days (${inKg ? 'kg' : 'g'})</h3><div class="week">${week}</div>` : '<p class="muted">No requests in the last 7 days.</p>';
+  const body = `${usage}
+      ${s && s.primary_model ? `<hr><div class="row"><span class="muted">Main model</span><span>${esc(s.primary_model)}</span></div>` : ''}
+      ${recent ? `<table class="table"><thead><tr><th>Recent</th><th class="num">In</th><th class="num">Out</th><th class="num">CO2</th></tr></thead><tbody>${recent}</tbody></table>` : ''}`;
+  $('keyDetail').innerHTML = `<button class="btn back" type="button" data-action="key-back">Back to keys</button>
+    <div><div class="title">${dot(color)}<span id="detailName">${esc(k.label)}</span><span class="state">${statusText(k)}</span></div>
+    <div class="muted">${k.notes ? `${esc(k.notes)}, created` : 'Created'} ${ago(k.created_at).toLowerCase()}</div></div>
+    ${body}
+    ${k.revoked_at ? `<p class="muted">Revoked ${ago(k.revoked_at).toLowerCase()}. It can no longer be used.</p>` : `<div class="actions">
+      <button class="btn" type="button" data-action="key-rename">Rename</button><button class="btn" type="button" data-action="key-regenerate">Regenerate</button><button class="btn danger" type="button" data-action="key-revoke">Revoke</button></div>`}`;
+}
+// After a page turn or a search: show the list, then the first key's details.
+async function browseKeys() {
+  const id = pickKey(state.keys);
+  drawKeys();
+  if (id) await showKeyDetail(id);
+}
+async function showKeyDetail(id) {
+  if (state.keyDetail && state.keyDetail.id === id) return;
+  const detail = await fetchKeyDetail(id);
+  if (detail && detail.id === state.keyId) { state.keyDetail = detail; drawKeyDetail(); }
+}
+async function selectKey(id) {
+  state.keyId = Number(id);
+  state.renaming = false;
+  $('keysBody').classList.add('detail-open');   // only matters on a phone
+  drawKeys();
+  if (matchMedia('(max-width: 820px)').matches) scrollTo(0, 0);
+  await showKeyDetail(state.keyId);
+}
+function renameKey() {
+  const k = state.keys.find((x) => x.id === state.keyId);
+  const box = $('detailName');
+  state.renaming = true;                         // polling must not replace the field
+  box.innerHTML = '<input class="input" maxlength="64" aria-label="Key name">';
+  const input = box.firstElementChild;
+  input.value = k.label;
+  input.select();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return;
+    done = true;
+    const label = input.value.trim();
+    if (save && label && label !== k.label) {
+      const r = await admin(`api_keys/${k.id}`, 'PATCH', { label });
+      if (r && !r.ok) toast(r.error, true);
+      if (r && r.ok) toast(`Renamed to ${label}`);
     }
-    const key = getOffsetKey();
-    if (!key) { labelEl.textContent = current; finish(); return; }
-    try {
-      const r = await adminFetch('/carbon/api_keys/' + keyId, key, 'PATCH', {label: newLabel});
-      if (!r.ok) {
-        labelEl.textContent = current;
-        finish();
-        alert('Rename failed.');
-        return;
-      }
-      finish();
-      loadApiKeys();
-    } catch (e) {
-      labelEl.textContent = current;
-      finish();
-    }
+    state.renaming = false;
+    drawKeyDetail();
+    load();
   };
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); commit(); }
-    else if (e.key === 'Escape') { committed = true; labelEl.textContent = current; finish(); }
+    if (e.key === 'Enter') finish(true);
+    if (e.key === 'Escape') finish(false);
   });
-  input.addEventListener('blur', commit);
-  input.addEventListener('click', (e) => e.stopPropagation());
-  labelEl.textContent = '';
-  labelEl.appendChild(input);
-  input.focus();
-  input.select();
+  input.addEventListener('blur', () => finish(true));
+}
+async function revokeKey() {
+  const k = state.keys.find((x) => x.id === state.keyId);
+  if (!await confirmAction(`Revoke ${k.label}?`, 'Anything using this key stops working within about a minute. This cannot be undone.', 'Revoke')) return;
+  const r = await admin(`api_keys/${k.id}`, 'DELETE');
+  if (!r) return;
+  if (!r.ok) { toast(r.error, true); return; }
+  toast(r.data.warning ? `${k.label} is revoked here, but: ${r.data.warning}` : `${k.label} is revoked`, Boolean(r.data.warning));
+  $('keysBody').classList.remove('detail-open');
+  load();
+}
+async function regenerateKey() {
+  const k = state.keys.find((x) => x.id === state.keyId);
+  if (!await confirmAction(`Regenerate ${k.label}?`, 'You get a new key, and the current one stops working within about a minute. Update every client that uses it.', 'Regenerate')) return;
+  const r = await admin(`api_keys/${k.id}/regenerate`, 'POST');
+  if (!r) return;
+  if (!r.ok) { toast(r.error, true); return; }
+  if (r.data.kv_warning) toast(r.data.kv_warning, true);
+  showToken('Key regenerated', r.data.label, r.data.token);
+}
+async function createKey() {
+  const label = $('newKeyLabel').value.trim();
+  if (!label) { $('newKeyError').textContent = 'Enter a name.'; return; }
+  const button = $('newKeyCreate');
+  button.disabled = true;
+  $('newKeyError').textContent = '';
+  const r = await admin('api_keys', 'POST', { label, notes: $('newKeyNotes').value.trim() });
+  button.disabled = false;
+  if (!r) return;
+  if (!r.ok) { $('newKeyError').textContent = r.error; return; }
+  $('newKeyDialog').close();
+  state.newKeyId = r.data.id;
+  $('keySearch').value = '';
+  location.hash = 'keys';
+  showToken('Key created', r.data.label, r.data.token);
 }
 
-// -- Create-key wizard (step 2: token reveal + snippets) --
-
-async function fetchClientConfig() {
-  if (_publicApiUrl !== null) return _publicApiUrl;
+// The token lives only while its dialog is open.
+let token = null;
+async function showToken(title, label, value) {
+  let base = location.origin;
+  let model = 'your-model';
   try {
-    const r = await fetch('/carbon/api_keys/_client_config');
-    const d = await r.json();
-    _publicApiUrl = d.public_api_url || window.location.origin;
-  } catch (e) {
-    _publicApiUrl = window.location.origin;
-  }
-  return _publicApiUrl;
+    const [config, models] = await Promise.all([getJson('api_keys/_client_config'), getJson('models')]);
+    base = config.public_api_url || base;
+    model = (models.find((m) => m.model) || {}).model || model;
+  } catch (e) { /* the defaults still make a usable example */ }
+  token = { label, value, base, model };
+  $('tokenTitle').textContent = title;
+  $('tokenLabel').textContent = label;
+  $('tokenText').textContent = value;
+  drawSnippet('curl');
+  await openDialog('tokenDialog');
+  token = null;
+  $('tokenText').textContent = '';
+  $('snippetText').textContent = '';
+  load();
 }
-
-function snippetFor(name, token, label, apiBase) {
-  // All templates are stitched as escaped HTML; we color via inline spans
-  // (no innerHTML from the user -- only `token` and `label`, which we esc()).
-  const tok = `<span class="snippet-token">${esc(token)}</span>`;
-  const lbl = esc(label || 'my-client');
-  if (name === 'curl') {
-    return `<span class="snippet-comment"># Test the new token</span>
-curl ${esc(apiBase)}/v1/chat/completions \\
-  -H <span class="snippet-str">"Content-Type: application/json"</span> \\
-  -H <span class="snippet-str">"Authorization: Bearer ${tok}"</span> \\
-  -d <span class="snippet-str">'{
-    "model": "gpt-oss-120b",
+const SNIPPETS = {
+  curl: (t) => `curl ${t.base}/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${t.value}" \\
+  -d '{
+    "model": "${t.model}",
     "messages": [{"role": "user", "content": "hello"}]
-  }'</span>`;
-  }
-  if (name === 'python') {
-    return `<span class="snippet-comment"># pip install openai</span>
-<span class="snippet-key">from</span> openai <span class="snippet-key">import</span> OpenAI
+  }'`,
+  python: (t) => `# pip install openai
+from openai import OpenAI
 
 client = OpenAI(
-    base_url=<span class="snippet-str">"${esc(apiBase)}/v1"</span>,
-    api_key=<span class="snippet-str">"${tok}"</span>,
+    base_url="${t.base}/v1",
+    api_key="${t.value}",
 )
 
 resp = client.chat.completions.create(
-    model=<span class="snippet-str">"gpt-oss-120b"</span>,
-    messages=[{<span class="snippet-str">"role"</span>: <span class="snippet-str">"user"</span>, <span class="snippet-str">"content"</span>: <span class="snippet-str">"hello"</span>}],
+    model="${t.model}",
+    messages=[{"role": "user", "content": "hello"}],
 )
-<span class="snippet-key">print</span>(resp.choices[<span class="snippet-str">0</span>].message.content)`;
-  }
-  if (name === 'openwebui') {
-    return `<span class="snippet-comment"># Settings -> Connections -> "+ Add OpenAI API Connection"</span>
+print(resp.choices[0].message.content)`,
+  openwebui: (t) => `# Settings > Connections > Add OpenAI API connection
 
-<span class="snippet-key">API Base URL</span>:  ${esc(apiBase)}/v1
-<span class="snippet-key">API Key</span>:       ${tok}
-<span class="snippet-key">Prefix ID</span>:     ${lbl}  <span class="snippet-comment"># optional, namespaces model names</span>
+API base URL:  ${t.base}/v1
+API key:       ${t.value}
+Prefix ID:     ${t.label}  (optional)
 
-<span class="snippet-comment"># Then "Verify Connection" -- models should populate automatically.</span>`;
-  }
-  if (name === 'claudecode') {
-    return `<span class="snippet-comment"># One-shot env vars for the current shell:</span>
-<span class="snippet-key">export</span> ANTHROPIC_BASE_URL=<span class="snippet-str">"${esc(apiBase)}"</span>
-<span class="snippet-key">export</span> ANTHROPIC_AUTH_TOKEN=<span class="snippet-str">"${tok}"</span>
+# Then choose "Verify connection". The models appear by themselves.`,
+  claudecode: (t) => `# For the current shell:
+export ANTHROPIC_BASE_URL="${t.base}"
+export ANTHROPIC_AUTH_TOKEN="${t.value}"
 claude
 
-<span class="snippet-comment"># Or persist via ~/.claude/settings.json:</span>
+# Or permanently, in ~/.claude/settings.json:
 {
-  <span class="snippet-str">"env"</span>: {
-    <span class="snippet-str">"ANTHROPIC_BASE_URL"</span>: <span class="snippet-str">"${esc(apiBase)}"</span>,
-    <span class="snippet-str">"ANTHROPIC_AUTH_TOKEN"</span>: <span class="snippet-str">"${tok}"</span>
+  "env": {
+    "ANTHROPIC_BASE_URL": "${t.base}",
+    "ANTHROPIC_AUTH_TOKEN": "${t.value}"
   }
-}`;
-  }
-  return '';
+}`,
+};
+function drawSnippet(name) {
+  if (!token) return;
+  all('#snippetTabs button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.snippet === name));
+  $('snippetText').textContent = SNIPPETS[name](token);
 }
 
-function renderSnippet(name) {
-  if (!_newKeyToken) return;
-  _activeSnippet = name;
-  document.querySelectorAll('#snippetTabs .snippet-tab').forEach(t => {
-    t.classList.toggle('active', t.dataset.snippet === name);
+// -- Pages --
+const VIEWS = {
+  overview: { title: 'Overview', load: loadOverview },
+  requests: { title: 'Requests', load: loadRequests },
+  offsets: { title: 'Offsets', load: loadOffsets },
+  keys: { title: 'API keys', load: loadKeys },
+};
+function showView() {
+  const [page, scope = 'active'] = location.hash.slice(1).split('/');
+  const name = VIEWS[page] ? page : 'overview';
+  const keyScope = KEY_SCOPES[scope] ? scope : 'active';
+  if (name === state.view && (name !== 'keys' || keyScope === state.keyScope)) return;
+  if (name === 'keys' && keyScope !== state.keyScope) { state.keyPage = 0; $('keySearch').value = ''; }
+  state.keyScope = keyScope;
+  state.view = name;
+  state.renaming = false;
+  $('keysBody').classList.remove('detail-open');
+  Object.keys(VIEWS).forEach((v) => { $(`view-${v}`).hidden = v !== name; });
+  all('.nav a, .tabbar a').forEach((a) => {
+    if (a.getAttribute('href') === `#${name}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
-  document.getElementById('snippetContent').innerHTML =
-    snippetFor(name, _newKeyToken, _newKeyLabel, _publicApiUrl || window.location.origin);
+  document.title = `${VIEWS[name].title} - Carbon Proxy`;
+  scrollTo(0, 0);
+  load();
+}
+function showControls() {
+  all('[data-ranges] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.range === state.range));
+  all('#dailyView button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.view === state.daily));
+  $('dailyMetric').value = state.metric;
 }
 
-function copySnippet() {
-  // Copy from .textContent so the snippet-* color spans don't pollute the clipboard.
-  const text = document.getElementById('snippetContent').textContent;
-  const btn = document.getElementById('snippetCopyBtn');
-  navigator.clipboard.writeText(text).then(() => {
-    btn.textContent = 'Copied!';
-    setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
-  }).catch(() => {
-    const range = document.createRange();
-    range.selectNode(document.getElementById('snippetContent'));
-    window.getSelection().removeAllRanges();
-    window.getSelection().addRange(range);
-  });
-}
-
-function openCreateKeyModal() {
-  document.getElementById('createKeyForm').style.display = '';
-  document.getElementById('createKeyReveal').style.display = 'none';
-  document.getElementById('createKeyTitle').textContent = 'Create API Key';
-  document.getElementById('createKeyLabel').value = '';
-  document.getElementById('createKeyNotes').value = '';
-  document.getElementById('createKeyStatus').textContent = '';
-  document.getElementById('createKeyStatus').style.color = '';
-  document.getElementById('createKeyConfirm').disabled = false;
-  document.getElementById('createKeyConfirm').textContent = 'Create';
-  document.getElementById('createKeyModal').classList.add('active');
-  document.getElementById('createKeyLabel').focus();
-  // Warm the cache so the snippet step renders instantly with the right URL.
-  fetchClientConfig();
-}
-
-function closeCreateKeyModal() {
-  document.getElementById('createKeyModal').classList.remove('active');
-  // Wipe the plaintext token from the DOM + module state -- it would
-  // otherwise linger until the next create or a page refresh.
-  document.getElementById('createKeyToken').textContent = '';
-  document.getElementById('snippetContent').innerHTML = '';
-  _newKeyToken = null;
-  _newKeyLabel = null;
-  _activeSnippet = 'curl';
-  loadApiKeys();  // refresh list in case a key was created
-}
-
-async function createApiKey() {
-  const label = document.getElementById('createKeyLabel').value.trim();
-  const notes = document.getElementById('createKeyNotes').value.trim();
-  const status = document.getElementById('createKeyStatus');
-  const btn = document.getElementById('createKeyConfirm');
-
-  if (!label) {
-    status.textContent = 'Label is required.';
-    status.style.color = 'var(--red)';
-    return;
-  }
-  const key = getOffsetKey();
-  if (!key) return;
-
-  btn.disabled = true;
-  btn.textContent = 'Creating...';
-  status.textContent = '';
-  status.style.color = '';
-
-  try {
-    const r = await adminFetch('/carbon/api_keys', key, 'POST', {label, notes});
-    const d = await r.json();
-    if (!r.ok) {
-      status.textContent = d.detail || 'Failed to create key.';
-      status.style.color = 'var(--red)';
-      btn.disabled = false;
-      btn.textContent = 'Create';
-      return;
-    }
-    // Swap form for reveal + snippets
-    document.getElementById('createKeyForm').style.display = 'none';
-    document.getElementById('createKeyReveal').style.display = '';
-    document.getElementById('createKeyTitle').textContent = 'Connect a client';
-    document.getElementById('createKeyToken').textContent = d.token;
-    _newKeyToken = d.token;
-    _newKeyLabel = label;
-    await fetchClientConfig();
-    renderSnippet(_activeSnippet);
-  } catch (e) {
-    status.textContent = 'Network error.';
-    status.style.color = 'var(--red)';
-    btn.disabled = false;
-    btn.textContent = 'Create';
-  }
-}
-
-async function copyNewToken() {
-  const token = document.getElementById('createKeyToken').textContent;
-  const btn = document.getElementById('copyTokenBtn');
-  try {
-    await navigator.clipboard.writeText(token);
-    btn.textContent = 'Copied!';
-    setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
-  } catch (e) {
-    // Fallback: select the code block
-    const range = document.createRange();
-    range.selectNode(document.getElementById('createKeyToken'));
-    window.getSelection().removeAllRanges();
-    window.getSelection().addRange(range);
-  }
-}
-
-async function revokeApiKey(id) {
-  const label = _apiKeyLabelsById[id] || 'this key';
-  if (!confirm(`Revoke API key "${label}"?\n\nIt will stop working at the Cloudflare edge within ~60 seconds.`)) return;
-  const key = getOffsetKey();
-  if (!key) return;
-
-  try {
-    const r = await adminFetch('/carbon/api_keys/' + id, key, 'DELETE');
-    if (!r.ok) {
-      const d = await r.json().catch(() => ({}));
-      alert(d.detail || 'Failed to revoke key.');
-      return;
-    }
-    const d = await r.json();
-    if (d.warning) alert('Key revoked locally, but: ' + d.warning);
-    if (_expandedKeyId === id) _expandedKeyId = null;
-    loadApiKeys();
-  } catch (e) {
-    alert('Network error revoking key.');
-  }
-}
-
-async function regenerateApiKey(id) {
-  const label = _apiKeyLabelsById[id] || 'this key';
-  if (!confirm(`Regenerate API key "${label}"?\n\nYou get a new token. The current token stops working at the Cloudflare edge within ~60 seconds, so update every client that uses it.`)) return;
-  const key = getOffsetKey();
-  if (!key) return;
-
-  try {
-    const r = await adminFetch(`/carbon/api_keys/${id}/regenerate`, key, 'POST');
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      alert(d.detail || 'Failed to regenerate key.');
-      return;
-    }
-    // Reuse the create modal's reveal step: same one-time token + snippets.
-    document.getElementById('createKeyForm').style.display = 'none';
-    document.getElementById('createKeyReveal').style.display = '';
-    document.getElementById('createKeyTitle').textContent = `New token for "${d.label}"`;
-    document.getElementById('createKeyToken').textContent = d.token;
-    _newKeyToken = d.token;
-    _newKeyLabel = d.label;
-    document.getElementById('createKeyModal').classList.add('active');
-    await fetchClientConfig();
-    renderSnippet(_activeSnippet);
-    if (d.kv_warning) alert('Token regenerated, but: ' + d.kv_warning);
-  } catch (e) {
-    alert('Network error regenerating key.');
-  }
-}
-
-// Snippet tab click delegation -- a single listener handles all four tabs
-// regardless of when the create modal is rendered.
+// -- Events --
+const ACTIONS = {
+  'offset-now': () => { location.hash = 'offsets'; setTimeout(() => $('buyAmount').focus(), 50); },
+  'page-prev': () => { state.page = Math.max(0, state.page - 1); load(); scrollTo(0, 0); },
+  'page-next': () => { state.page += 1; load(); scrollTo(0, 0); },
+  unlock: async () => { if (await askAdminKey()) load(); },
+  'new-key': () => { $('newKeyForm').reset(); $('newKeyError').textContent = ''; openDialog('newKeyDialog'); $('newKeyLabel').focus(); },
+  'keys-prev': () => { state.keyPage -= 1; browseKeys(); },
+  'keys-next': () => { state.keyPage += 1; browseKeys(); },
+  'key-back': () => { $('keysBody').classList.remove('detail-open'); },
+  'key-rename': renameKey, 'key-regenerate': regenerateKey, 'key-revoke': revokeKey,
+  'close-dialog': (el) => el.closest('dialog').close(),
+  'copy-token': (el) => token && copyText(token.value, el, $('tokenText')),
+  'copy-snippet': (el) => copyText($('snippetText').textContent, el, $('snippetText')),
+};
 document.addEventListener('click', (e) => {
-  const tab = e.target.closest('#snippetTabs .snippet-tab');
-  if (tab && tab.dataset.snippet) renderSnippet(tab.dataset.snippet);
+  const el = e.target.closest('[data-action], [data-range], [data-view], [data-kg], [data-snippet], [data-source], tr[data-key]');
+  if (!el) return;
+  const d = el.dataset;
+  if (d.action) ACTIONS[d.action](el);
+  else if (d.range) { state.range = d.range; state.page = 0; localStorage.setItem('range', d.range); showControls(); load(); }
+  else if (d.view) { state.daily = d.view; localStorage.setItem('dailyView', d.view); showControls(); load(); }
+  else if (d.kg) setAmount(d.kg);
+  else if (d.snippet) drawSnippet(d.snippet);
+  else if (d.source) { state.source = d.source; state.model = ''; state.page = 0; location.hash = 'requests'; }
+  else if (d.key) selectKey(d.key);
 });
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  if (el.dataset.filter) { state[el.dataset.filter] = el.value; state.page = 0; fillFilters(); load(); }
+  else if (el.id === 'dailyMetric') { state.metric = el.value; localStorage.setItem('heatmapMetric', el.value); load(); }
+  else if (el.id === 'keyScope') location.hash = el.value === 'active' ? 'keys' : `keys/${el.value}`;
+});
+$('keySearch').addEventListener('input', () => { state.keyPage = 0; browseKeys(); });
+$('buyAmount').addEventListener('input', amountChanged);
+$('buyForm').addEventListener('submit', (e) => { e.preventDefault(); buyOffset(); });
+$('newKeyForm').addEventListener('submit', (e) => { e.preventDefault(); createKey(); });
+$('autoSwitch').addEventListener('click', toggleAuto);
+addEventListener('hashchange', showView);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadLive(); load(); } });
 
-async function openOffsetModal() {
-  const modal = document.getElementById('offsetModal');
-  const input = document.getElementById('offsetAmount');
-  const status = document.getElementById('offsetStatus');
-  status.textContent = '';
-  document.getElementById('quoteSection').style.display = 'none';
-  document.getElementById('confirmOffsetBtn').style.display = 'none';
-  document.getElementById('quoteBtn').style.display = '';
-
-  // Pre-fill with current balance
-  try {
-    const r = await fetch('/carbon/balance');
-    const bal = await r.json();
-    const grams = Math.ceil(bal.balance_grams || 0);
-    input.value = grams > 0 ? grams : '';
-    if (grams <= 0) status.textContent = 'No carbon debt to offset.';
-  } catch(e) { input.value = ''; }
-
-  modal.classList.add('active');
-  input.focus();
-
-  // Auto-fetch quote if there's a balance
-  if (input.value && parseFloat(input.value) > 0) fetchQuote();
-}
-
-function closeOffsetModal() {
-  document.getElementById('offsetModal').classList.remove('active');
-}
-
-function clearQuote() {
-  document.getElementById('quoteSection').style.display = 'none';
-  document.getElementById('confirmOffsetBtn').style.display = 'none';
-  document.getElementById('quoteBtn').style.display = '';
-}
-
-async function fetchQuote() {
-  const grams = parseFloat(document.getElementById('offsetAmount').value);
-  if (!grams || grams <= 0) return;
-
-  const status = document.getElementById('offsetStatus');
-  const quoteBtn = document.getElementById('quoteBtn');
-  quoteBtn.disabled = true; quoteBtn.textContent = 'Quoting...';
-  status.textContent = '';
-
-  try {
-    const r = await fetch('/carbon/quote?co2_grams=' + grams);
-    const d = await r.json();
-
-    if (!d.quotes || !d.quotes.length) {
-      status.textContent = 'No quotes available. Check provider configuration.';
-      quoteBtn.disabled = false; quoteBtn.textContent = 'Get Quote';
-      return;
-    }
-
-    let html = '';
-    for (const q of d.quotes) {
-      const cost = q.cost_cents ? '$' + (q.cost_cents / 100).toFixed(2) : 'Pre-funded';
-      const requestedG = parseFloat(document.getElementById('offsetAmount').value);
-      const roundedUp = q.amount_kg * 1000 > requestedG;
-      const kgLabel = roundedUp ? `${q.amount_kg} kg (rounded up from ${requestedG}g)` : `${q.amount_kg} kg`;
-      html += `<div class="modal-quote-row"><span>${esc(q.provider)}</span><span>${kgLabel}</span></div>`;
-      html += `<div class="modal-quote-row"><span>Estimated cost</span><span class="modal-quote-cost">${cost}</span></div>`;
-    }
-    document.getElementById('quoteDetails').innerHTML = html;
-    document.getElementById('quoteSection').style.display = '';
-    document.getElementById('confirmOffsetBtn').style.display = '';
-    quoteBtn.style.display = 'none';
-  } catch(e) {
-    status.textContent = 'Failed to get quote.';
-  }
-  quoteBtn.disabled = false; quoteBtn.textContent = 'Get Quote';
-}
-
-async function confirmOffset() {
-  const key = getOffsetKey();
-  if (!key) return;
-
-  const grams = parseFloat(document.getElementById('offsetAmount').value);
-  if (!grams || grams <= 0) return;
-
-  const btn = document.getElementById('confirmOffsetBtn');
-  const status = document.getElementById('offsetStatus');
-  btn.disabled = true; btn.textContent = 'Purchasing...';
-  status.textContent = '';
-
-  try {
-    const r = await adminFetch('/carbon/offset?co2_grams=' + grams, key, 'POST');
-    const d = await r.json();
-    if (r.ok) {
-      // Show cost in status
-      const results = d.results || [];
-      const costs = results.map(r => r.cost_cents ? '$' + (r.cost_cents / 100).toFixed(2) : 'pre-funded').join(', ');
-      status.textContent = 'Offset purchased! Cost: ' + costs;
-      status.style.color = 'var(--primary)';
-      btn.textContent = 'Done!';
-      refreshAll();
-      setTimeout(() => { closeOffsetModal(); status.style.color = ''; }, 2000);
-    } else {
-      status.textContent = d.detail || d.message || 'Offset failed';
-      status.style.color = 'var(--red)';
-      btn.textContent = 'Purchase';
-      btn.disabled = false;
-    }
-  } catch(e) {
-    status.textContent = 'Network error';
-    status.style.color = 'var(--red)';
-    btn.textContent = 'Purchase';
-    btn.disabled = false;
-  }
-}
-
-// -- Init --
-applyDailyViewUI();
-loadSources();
-loadApiKeys();
-refreshAll();
-setInterval(refreshLive, 3000);      // Power strip + chart every 3s
-setInterval(refreshData, 30000);     // Database-backed panels every 30s
-setInterval(loadSources, 60000);     // Refresh source list every minute
-setInterval(loadApiKeys, 30000);     // Refresh API keys (last_used_at) every 30s
-// Equivalents carousel: continuous auto-scroll with drag + wheel control
-(function setupCarousel() {
-  const carousel = document.getElementById('equivCarousel');
-  if (!carousel) return;
-  const AUTO_PX_PER_FRAME = 0.4; // ~24px/sec
-  const PAUSE_AFTER_INTERACT_MS = 1500;
-  const MOMENTUM_FRICTION = 0.94;     // multiplied each frame, blends toward ambient
-  const MOMENTUM_MAX = 60;            // cap px/frame to avoid runaway flings
-  // Ambient momentum is what auto-scroll looks like in momentum-space.
-  // scrollLeft -= momentum, and forward auto-scroll is scrollLeft += AUTO_PX_PER_FRAME,
-  // so the equivalent ambient momentum is the negative of the forward speed.
-  const AMBIENT_MOMENTUM = -AUTO_PX_PER_FRAME;
-
-  let isDown = false, startX = 0, startScroll = 0;
-  let lastX = 0, lastT = 0, velocity = 0;
-  let momentum = AMBIENT_MOMENTUM;
-  let pausedUntil = 0; // wheel/trackpad uses this; drag uses momentum directly
-
-  function wrap() {
-    const third = carousel.scrollWidth / 3;
-    if (!third) return;
-    if (carousel.scrollLeft >= third * 2) carousel.scrollLeft -= third;
-    else if (carousel.scrollLeft < third * 0.5) carousel.scrollLeft += third;
-  }
-
-  function tick() {
-    if (!isDown) {
-      if (Date.now() > pausedUntil) {
-        // Decay momentum exponentially toward ambient drift, regardless of sign.
-        // A forward fling slows to ambient; a reverse fling slows, reverses, and resumes ambient.
-        momentum = AMBIENT_MOMENTUM + (momentum - AMBIENT_MOMENTUM) * MOMENTUM_FRICTION;
-        carousel.scrollLeft -= momentum;
-      } else {
-        // Wheel/trackpad in progress — let the user drive; reset momentum so we resume cleanly.
-        momentum = AMBIENT_MOMENTUM;
-      }
-    }
-    wrap();
-    requestAnimationFrame(tick);
-  }
-  requestAnimationFrame(tick);
-
-  carousel.addEventListener('mousedown', (e) => {
-    isDown = true;
-    startX = e.pageX;
-    startScroll = carousel.scrollLeft;
-    lastX = e.pageX;
-    lastT = performance.now();
-    velocity = 0;
-    momentum = 0;
-    carousel.classList.add('dragging');
-    e.preventDefault();
-  });
-  window.addEventListener('mouseup', () => {
-    if (!isDown) return;
-    isDown = false;
-    carousel.classList.remove('dragging');
-    // Convert velocity (px/ms) to px/frame (~16.67ms) and clamp.
-    // Sign convention: scrollLeft -= momentum, so positive velocity (drag right) yields
-    // positive momentum which decreases scrollLeft → reverse direction. Symmetric for fling-left.
-    momentum = Math.max(-MOMENTUM_MAX, Math.min(MOMENTUM_MAX, velocity * 16.67));
-    // No pause window — let momentum decay smoothly back to ambient.
-    pausedUntil = 0;
-  });
-  window.addEventListener('mousemove', (e) => {
-    if (!isDown) return;
-    carousel.scrollLeft = startScroll - (e.pageX - startX);
-    const now = performance.now();
-    const dt = now - lastT;
-    if (dt > 0) {
-      // Smooth velocity with EMA for stability
-      const instant = (e.pageX - lastX) / dt; // px/ms (positive = drag right)
-      velocity = velocity * 0.6 + instant * 0.4;
-    }
-    lastX = e.pageX;
-    lastT = now;
-  });
-
-  // Wheel/trackpad: pause auto-scroll briefly so user motion isn't fought
-  carousel.addEventListener('wheel', (e) => {
-    // Translate vertical wheel to horizontal scroll if user has no horizontal delta
-    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      carousel.scrollLeft += e.deltaY;
-      e.preventDefault();
-    }
-    pausedUntil = Date.now() + PAUSE_AFTER_INTERACT_MS;
-  }, { passive: false });
-})();
+// -- Start --
+all('[data-ranges]').forEach((el) => { el.innerHTML = RANGES.map(([k, name]) => `<button type="button" data-range="${k}">${name}</button>`).join(''); });
+all('[data-req-head]').forEach((el) => { el.innerHTML = REQUEST_COLUMNS; });
+state.range = stored('range', RANGES.map(([k]) => k), '30d');
+state.metric = stored('heatmapMetric', Object.keys(METRICS), 'co2');
+state.daily = stored('dailyView', ['chart', 'heatmap'], 'chart');
+showControls();
+showView();
+loadLive();
+setInterval(loadLive, LIVE_MS);
+setInterval(() => { if (!document.hidden) { state.tick += 1; load(); } }, DATA_MS);
