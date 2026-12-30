@@ -1,50 +1,25 @@
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from config import settings
 import db
 from energy.carbon import equivalents
-from energy.power import monitor as power_monitor
 
 logger = logging.getLogger("carbon-proxy.trmnl")
 
 TRMNL_URL = "https://trmnl.com/api/custom_plugins"
 
-# Rotating equivalency sets — alternates each push cycle
-_eq_cycle = 0
-_EQ_SETS = [
-    lambda eq, green: [
-        {"label": "Cars Off Road*" if green else "Cars On Road*", "value": eq.get("cars_per_year", 0)},
-        {"label": "Homes Offset*" if green else "Homes Energy*", "value": eq.get("homes_energy_per_year", 0)},
-        {"label": "Flights Offset" if green else "Flights LA-NYC", "value": eq.get("flights_la_nyc", 0)},
-    ],
-    lambda eq, green: [
-        {"label": "Trees/Yr Offset" if green else "Trees/Yr Needed", "value": eq.get("trees_to_offset_yearly", 0)},
-        {"label": "Charges Offset" if green else "Phone Charges", "value": eq.get("smartphone_charges", 0)},
-        {"label": "Searches Offset" if green else "Google Searches", "value": eq.get("google_searches", 0)},
-    ],
-    lambda eq, green: [
-        {"label": "Km Not Driven" if green else "Km Driven", "value": eq.get("km_driven", 0)},
-        {"label": "Streaming Offset" if green else "Streaming Hrs", "value": eq.get("streaming_hours", 0)},
-        {"label": "Emails Offset" if green else "Emails Sent", "value": eq.get("emails_sent", 0)},
-    ],
-    lambda eq, green: [
-        {"label": "Coffees Offset" if green else "Coffees", "value": eq.get("coffee_cups", 0)},
-        {"label": "Kettles Offset" if green else "Kettle Boils", "value": eq.get("kettle_boils", 0)},
-        {"label": "Burgers Offset" if green else "Beef Burgers", "value": eq.get("beef_burgers", 0)},
-    ],
-    lambda eq, green: [
-        {"label": "ChatGPT Offset" if green else "ChatGPT Queries", "value": eq.get("chatgpt_queries", 0)},
-        {"label": "Laundry Offset" if green else "Laundry Loads", "value": eq.get("laundry_loads", 0)},
-        {"label": "Searches Offset" if green else "Google Searches", "value": eq.get("google_searches", 0)},
-    ],
-]
+# Which comparison to show; moves on with each push
+_fact_cycle = 0
 
 
 def _format_tokens(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f}B"
     if n >= 1_000_000:
         return f"{n / 1_000_000:.1f}M"
     if n >= 1_000:
@@ -52,53 +27,95 @@ def _format_tokens(n: int) -> str:
     return str(n)
 
 
-def _build_payload(summary: dict, balance: dict, power: dict) -> dict:
-    global _eq_cycle
+# One comparison per push for the full-screen layout:
+# (equivalents key, label when carbon negative, label otherwise)
+_FACTS = [
+    ("coffee_cups", "Coffees offset", "Coffees, same CO2"),
+    ("km_driven", "Km not driven", "Km driven, same CO2"),
+    ("smartphone_charges", "Phone charges offset", "Phone charges"),
+    ("streaming_hours", "Streaming hrs offset", "Streaming hours"),
+    ("kettle_boils", "Kettle boils offset", "Kettle boils"),
+]
+
+
+def _format_count(n: float) -> str:
+    """102136 -> "102K"; one decimal only where it carries information."""
+    for size, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
+        # 0.9995 so that e.g. 999,950 rolls over to 1.0M, not 1000K
+        if n >= size * 0.9995:
+            scaled = n / size
+            return f"{scaled:.0f}{suffix}" if scaled >= 99.95 else f"{scaled:.1f}{suffix}"
+    return f"{n:.0f}"
+
+
+def _format_mass(grams: float) -> tuple[str, str]:
+    """Grams -> (value, unit), short enough for a headline number."""
+    if grams >= 999_500:
+        return f"{grams / 1_000_000:.1f}", "t"
+    if grams >= 999.5:
+        kg = grams / 1000
+        return (f"{kg:.0f}" if kg >= 99.95 else f"{kg:.1f}"), "kg"
+    return (f"{grams:.0f}" if grams >= 9.95 or grams == 0 else f"{grams:.1f}"), "g"
+
+
+def _mass(grams: float) -> str:
+    return " ".join(_format_mass(grams))
+
+
+def _screen_vars(summary: dict, balance: dict, pulse: dict) -> dict:
+    """Ready-to-print values for the balance + daily pulse templates.
+
+    Formatting lives here because Liquid has no good way to pick units.
+    """
     emitted = balance.get("total_co2_grams", 0)
-    neutralized = balance.get("total_offset_grams", 0)
+    offset = balance.get("total_offset_grams", 0)
     debt = balance.get("balance_grams", 0)
-    pct = min(round((neutralized / emitted) * 100) if emitted > 0 else 0, 999)
-    is_green = debt < 0
-    # When carbon-negative, equivalents represent the surplus offset (not emissions)
-    eq = equivalents(abs(debt) if is_green else emitted)
+    if debt < 0:
+        status, caption = "Carbon negative", "ahead"
+    else:
+        status = "Carbon deficit" if debt > 0 else "Net zero"
+        caption = "to offset"
+    value, unit = _format_mass(abs(debt))
+    larger = max(emitted, offset) or 1
 
-    # Rotating equivalency set
-    eq_set = _EQ_SETS[_eq_cycle % len(_EQ_SETS)](eq, is_green)
-    _eq_cycle += 1
+    days = pulse["days"]
+    peak = max(co2 for _, co2 in days) or 1
+    today, today_unit = _format_mass(days[-1][1])
+    usual = pulse["usual_by_now"]
 
+    key, green_label, label = _FACTS[_fact_cycle % len(_FACTS)]
+    eq = equivalents(abs(debt) if debt < 0 else emitted)
     return {
-        "merge_variables": {
-            "total_requests": summary.get("total_requests", 0),
-            "total_tokens": _format_tokens(summary.get("total_tokens", 0)),
-            "energy_kwh": round(summary.get("total_energy_kwh", 0), 3),
-            "co2_grams": round(emitted, 1),
-            "neutralized_grams": round(neutralized, 1),
-            "debt_grams": round(debt, 1),
-            "neutralized_pct": pct,
-            "surplus": round(abs(debt), 1) if debt < 0 else 0,
-            "is_surplus": debt < 0,
-            "is_net_zero": debt == 0 and emitted > 0,
-            "trees_planted": balance.get("trees_planted", 0),
-            "total_cost": f"${balance.get('total_cost_cents', 0) / 100:.2f}",
-            "google_searches": eq.get("google_searches", 0),
-            "phone_charges": eq.get("smartphone_charges", 0),
-            "trees_to_neutralize": eq.get("trees_to_offset_yearly", 0),
-            "cars_per_year": eq.get("cars_per_year", 0),
-            "homes_energy_per_year": eq.get("homes_energy_per_year", 0),
-            "flights_la_nyc": eq.get("flights_la_nyc", 0),
-            "eq1_label": eq_set[0]["label"],
-            "eq1_value": eq_set[0]["value"],
-            "eq2_label": eq_set[1]["label"],
-            "eq2_value": eq_set[1]["value"],
-            "eq3_label": eq_set[2]["label"],
-            "eq3_value": eq_set[2]["value"],
-            "dynamic_carbon_intensity": bool(
-                settings.electricitymap_api_key and settings.electricitymap_zone
-            ),
-            "power_watts": power.get("total_watts", 0),
-            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        }
+        "status": status,
+        "status_filled": debt <= 0,
+        "balance_value": value,
+        "balance_caption": f"{unit} {caption}",
+        "offset_mass": _mass(offset),
+        "emitted_mass": _mass(emitted),
+        "offset_bar": round(offset / larger * 100),
+        "emitted_bar": round(emitted / larger * 100),
+        "today": f"{today} {today_unit}",
+        "usual": _mass(usual) if usual is not None else "",
+        # d = weekday letter, h = bar height as a percentage of the peak day.
+        # A day with any usage keeps a visible sliver.
+        "days": [
+            {"d": "MTWTFSS"[d.weekday()], "h": max(round(co2 / peak * 100), 2 if co2 else 0)}
+            for d, co2 in days
+        ],
+        "energy": f"{summary.get('total_energy_kwh', 0):.1f} kWh",
+        "total_tokens": _format_tokens(summary.get("total_tokens", 0)),
+        "requests": _format_count(summary.get("total_requests", 0)),
+        "fact_value": _format_count(eq[key]),
+        "fact_label": green_label if debt < 0 else label,
+        "updated": datetime.now(ZoneInfo(settings.report_timezone)).strftime("%b %-d, %H:%M"),
     }
+
+
+def _build_payload(summary: dict, balance: dict, pulse: dict) -> dict:
+    global _fact_cycle
+    screen = _screen_vars(summary, balance, pulse)
+    _fact_cycle += 1
+    return {"merge_variables": screen}
 
 
 async def _post_to_trmnl(payload: dict):
@@ -120,8 +137,8 @@ async def push_loop():
         try:
             summary = await asyncio.to_thread(db.get_summary)
             balance = await asyncio.to_thread(db.get_balance)
-            power = power_monitor.get_current_power()
-            payload = _build_payload(summary, balance, power)
+            pulse = await asyncio.to_thread(db.get_co2_pulse)
+            payload = _build_payload(summary, balance, pulse)
             await _post_to_trmnl(payload)
         except asyncio.CancelledError:
             logger.info("TRMNL push loop cancelled")

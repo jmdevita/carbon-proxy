@@ -274,6 +274,46 @@ def get_daily_breakdown(
         return [dict(row) for row in rows]
 
 
+def get_co2_pulse(days: int = 14, now: datetime | None = None) -> dict:
+    """CO2 per local day for the last `days` days (oldest first, today last),
+    plus the usual amount by this time of day.
+
+    "Usual" is the mean over the earlier days in the window of what each had
+    emitted by the current local time, so a morning is compared with mornings.
+    Days before the first recorded request are not counted; idle days are.
+    It is None when there is no earlier day to compare with.
+    """
+    local_now = (now or datetime.now(timezone.utc)).astimezone(_report_tz())
+    dates = [local_now.date() - timedelta(days=n) for n in range(days - 1, -1, -1)]
+    with _db_lock:
+        conn = _get_conn()
+        totals = {
+            r["local_date"]: r["co2"]
+            for r in conn.execute(
+                "SELECT local_date, SUM(co2_grams) AS co2 FROM requests "
+                "WHERE local_date BETWEEN ? AND ? GROUP BY local_date",
+                (dates[0].isoformat(), dates[-1].isoformat()),
+            )
+        }
+        first = conn.execute(
+            "SELECT MIN(local_date) FROM requests WHERE local_date != ''"
+        ).fetchone()[0]
+        by_now = []
+        for day in dates[:-1]:
+            if first is None or day.isoformat() < first:
+                continue
+            cutoff = datetime.combine(day, local_now.time(), _report_tz())
+            by_now.append(conn.execute(
+                "SELECT COALESCE(SUM(co2_grams), 0) FROM requests "
+                "WHERE local_date = ? AND timestamp <= ?",
+                (day.isoformat(), cutoff.astimezone(timezone.utc).isoformat()),
+            ).fetchone()[0])
+    return {
+        "days": [(d, totals.get(d.isoformat(), 0.0)) for d in dates],
+        "usual_by_now": sum(by_now) / len(by_now) if by_now else None,
+    }
+
+
 def log_offset(
     provider: str,
     co2_grams_offset: float,

@@ -1,55 +1,51 @@
-<div class="layout layout--col layout--stretch-x layout--stretch-y">
-  <div class="flex flex--col flex--evenly stretch-y stretch-x">
-
-    <!-- Status -->
-    <div class="flex flex--center-x">
-      {% if is_surplus %}
-      <span class="label label--large label--filled">Carbon Negative</span>
-      {% elsif is_net_zero %}
-      <span class="label label--large label--filled">Net Zero</span>
-      {% else %}
-      <span class="label label--large label--outline">Carbon Deficit</span>
-      {% endif %}
-    </div>
-
-    <!-- Metrics -->
-    <div class="flex gap--medium">
-      <div class="grow text--center">
-        <span class="value value--small">{{ co2_grams }}g</span>
-        <span class="label label--small label--underline">CO2 Emitted</span>
+<div class="layout layout--col layout--stretch-x">
+  <div class="flex flex--row stretch-x" style="height:100%;gap:18px;padding:2px 10px;box-sizing:border-box;align-items:stretch">
+    <div class="flex flex--col flex--between" style="width:250px;flex:none;align-items:flex-start">
+      <span class="label {% if status_filled %}label--filled{% else %}label--outline{% endif %}">{{ status }}</span>
+      <div class="flex flex--row gap--small" style="align-items:baseline;justify-content:flex-start">
+        <span class="value value--large value--tnums">{{ balance_value }}</span>
+        <span class="label label--large" style="white-space:nowrap">{{ balance_caption }}</span>
       </div>
-      <div class="grow text--center">
-        <span class="value value--small">{{ total_requests }}</span>
-        <span class="label label--small label--underline">Requests</span>
-      </div>
-      <div class="grow text--center">
-        <span class="value value--small">{{ total_tokens }}</span>
-        <span class="label label--small label--underline">Tokens</span>
-      </div>
-    </div>
-
-    <!-- Carbon debt -->
-    <div class="stretch-x">
-      <div class="flex flex--between flex--bottom stretch-x">
-        <span class="label label--small">Carbon Debt</span>
-        <span class="value value--xxsmall">{{ neutralized_pct }}%</span>
-      </div>
-      <div class="progress-bar progress-bar--small stretch-x">
-        <div class="track">
-          {% if is_surplus %}
-          <div class="fill" style="width:100%;"></div>
-          {% elsif is_net_zero %}
-          <div class="fill" style="width:100%;"></div>
+      <div class="flex flex--col stretch-x" style="gap:4px;align-items:stretch">
+        <div class="flex flex--row flex--between">
+          <span class="label label--small">{{ emitted_mass }} emitted</span>
+          <span class="label label--small">{{ offset_mass }} offset</span>
+        </div>
+        <!-- The shorter part is drawn over the longer one -->
+        <div style="position:relative;height:16px">
+          {% if offset_bar < emitted_bar %}
+          <div class="bg--black rounded--small" style="position:absolute;left:0;top:0;height:16px;width:{{ emitted_bar }}%"></div>
+          <div class="bg--gray-50 rounded--small" style="position:absolute;left:0;top:0;height:16px;width:{{ offset_bar }}%"></div>
           {% else %}
-          <div class="fill" style="width:{{ neutralized_pct }}%;"></div>
+          <div class="bg--gray-50 rounded--small" style="position:absolute;left:0;top:0;height:16px;width:{{ offset_bar }}%"></div>
+          <div class="bg--black rounded--small" style="position:absolute;left:0;top:0;height:16px;width:{{ emitted_bar }}%"></div>
           {% endif %}
         </div>
       </div>
     </div>
 
+    <div style="width:0;border-left:2px dotted #000;align-self:stretch;flex:none"></div>
+
+    <div class="flex flex--col flex--center-y" style="flex:none;align-items:flex-start;gap:4px">
+      <span class="value value--large value--tnums" style="white-space:nowrap">{{ today }}</span>
+      <span class="label label--small">CO2 today</span>
+    </div>
+    <div style="flex:1;min-width:0;align-self:flex-end">
+    <div class="flex flex--row stretch-x" style="height:140px;gap:4px;align-items:stretch">
+      {% for day in days %}
+      <div class="flex flex--col" style="flex:1;min-width:0;align-items:stretch;gap:3px">
+        <div style="flex:1;display:flex;align-items:flex-end">
+          <div class="{% if forloop.last %}bg--black{% else %}bg--gray-50{% endif %}" style="width:100%;height:{{ day.h }}%;border-radius:3px 3px 0 0"></div>
+        </div>
+        <span class="label label--small" style="display:block;width:100%;text-align:center">{{ day.d }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    </div>
   </div>
 </div>
 <div class="title_bar">
+  <svg viewBox="10 9 44 46" width="22" height="22" style="flex:none"><path d="M52 11C28 10 12 20 12 37C12 47 19 53 28 53C46 53 54 36 52 11Z" fill="#000"/><path d="M37 17L21 36H31L26 49L43 29H33Z" fill="#fff"/></svg>
   <span class="title">Carbon Proxy</span>
-  <span class="instance">{{ updated_at | date: "%b %d, %H:%M" }}</span>
+  <span class="instance">{{ updated }}</span>
 </div>

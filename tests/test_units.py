@@ -1,13 +1,16 @@
 """Unit tests for logic that needs no running server."""
 import asyncio
 import json
+from pathlib import Path
+import re
 import struct
 import time
+from datetime import datetime
 
 import httpx
 import pytest
 
-from api import offsets
+from api import offsets, trmnl
 from config import settings
 from core.proxy import _extract_tokens, _merge_stream_usage
 from energy import carbon
@@ -327,3 +330,89 @@ def test_key_reads_need_admin_in_process(keys_client):
     assert anon.get("/carbon/api_keys").status_code == 401
     assert anon.get(f"/carbon/api_keys/{created['id']}/stats").status_code == 401
     assert client.get("/carbon/api_keys").json()[0]["label"] == "runner"
+
+
+# --- TRMNL screen ---
+
+
+def _at(text):
+    return datetime.fromisoformat(text)
+
+
+def test_co2_pulse_compares_with_the_same_time_of_day(fresh_db):
+    # Local (New York, UTC-4) noon on the 10th.
+    now = _at("2026-06-10T16:00:00+00:00")
+    _insert(fresh_db, "2026-06-08T14:00:00+00:00", co2=10.0)  # 10:00, counts
+    _insert(fresh_db, "2026-06-08T20:00:00+00:00", co2=90.0)  # 16:00, too late
+    _insert(fresh_db, "2026-06-10T02:00:00+00:00", co2=7.0)   # 22:00 on the 9th
+    _insert(fresh_db, "2026-06-10T15:00:00+00:00", co2=5.0)   # today
+    pulse = fresh_db.get_co2_pulse(days=4, now=now)
+    assert [(d.isoformat(), co2) for d, co2 in pulse["days"]] == [
+        ("2026-06-07", 0.0), ("2026-06-08", 100.0), ("2026-06-09", 7.0), ("2026-06-10", 5.0),
+    ]
+    # The 7th predates all data, so it is not averaged in: (10 + 0) / 2
+    assert pulse["usual_by_now"] == pytest.approx(5.0)
+
+
+def test_co2_pulse_same_wall_clock_across_dst(fresh_db):
+    # Clocks went back on 2026-11-01: local noon is 16:00 UTC before, 17:00 after.
+    _insert(fresh_db, "2026-10-31T16:30:00+00:00", co2=3.0)  # 12:30 local
+    pulse = fresh_db.get_co2_pulse(days=3, now=_at("2026-11-02T17:00:00+00:00"))
+    assert pulse["usual_by_now"] == 0.0
+
+
+def test_co2_pulse_empty_database(fresh_db):
+    pulse = fresh_db.get_co2_pulse()
+    assert len(pulse["days"]) == 14
+    assert pulse["usual_by_now"] is None
+
+
+@pytest.mark.parametrize("grams,text", [
+    (0, "0 g"), (4.26, "4.3 g"), (57.2, "57 g"), (999.7, "1.0 kg"),
+    (10838.7, "10.8 kg"), (99_960, "100 kg"), (1_260_000, "1.3 t"),
+])
+def test_mass_format(grams, text):
+    assert trmnl._mass(grams) == text
+
+
+@pytest.mark.parametrize("n,text", [
+    (0, "0"), (152.7, "153"), (1500, "1.5K"), (102_136, "102K"), (999_950, "1.0M"),
+])
+def test_count_format(n, text):
+    assert trmnl._format_count(n) == text
+
+
+def _balance(emitted, offset):
+    return {"total_co2_grams": emitted, "total_offset_grams": offset, "balance_grams": emitted - offset}
+
+
+@pytest.mark.parametrize("emitted,offset,status,filled,value,caption,bars", [
+    (13161.3, 24000.0, "Carbon negative", True, "10.8", "kg ahead", (100, 55)),
+    (13161.3, 10000.0, "Carbon deficit", False, "3.2", "kg to offset", (76, 100)),
+    (500.0, 500.0, "Net zero", True, "0", "g to offset", (100, 100)),
+    (0, 0, "Net zero", True, "0", "g to offset", (0, 0)),
+])
+def test_screen_vars_by_carbon_state(fresh_db, emitted, offset, status, filled, value, caption, bars):
+    v = trmnl._screen_vars({}, _balance(emitted, offset), fresh_db.get_co2_pulse())
+    assert (v["status"], v["status_filled"]) == (status, filled)
+    assert (v["balance_value"], v["balance_caption"]) == (value, caption)
+    assert (v["offset_bar"], v["emitted_bar"]) == bars
+    assert v["usual"] == ""
+
+
+def test_payload_covers_the_templates_and_stays_small(fresh_db):
+    for day in range(1, 15):
+        _insert(fresh_db, f"2026-06-{day:02d}T15:00:00+00:00", co2=day * 5.0)
+    payload = trmnl._build_payload(
+        fresh_db.get_summary(), fresh_db.get_balance(),
+        fresh_db.get_co2_pulse(now=_at("2026-06-14T16:00:00+00:00")),
+    )
+    v = payload["merge_variables"]
+    assert v["days"][-1] == {"d": "S", "h": 100}
+    assert v["today"] == "70 g"
+    templates = list((Path(trmnl.__file__).parent.parent / "static/trmnl").glob("*.html"))
+    assert len(templates) == 4
+    used = {n for t in templates for n in re.findall(r"{{ (\w+) }}", t.read_text())}
+    assert used <= v.keys()
+    # TRMNL documents a 5 KB limit; stay under the older 2 KB figure as well
+    assert len(json.dumps(payload)) < 2000

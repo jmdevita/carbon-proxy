@@ -1,54 +1,29 @@
-<div class="layout layout--col layout--stretch-x layout--stretch-y">
-  <div class="flex flex--col flex--evenly stretch-y stretch-x">
-
-    <!-- Status -->
-    <div class="flex flex--center-x">
-      {% if is_surplus %}
-      <span class="label label--filled">Carbon Negative</span>
-      {% elsif is_net_zero %}
-      <span class="label label--filled">Net Zero</span>
-      {% else %}
-      <span class="label label--outline">Carbon Deficit</span>
-      {% endif %}
-    </div>
-
-    <!-- Metrics -->
-    <div class="flex flex--bottom gap--small">
-      <div class="grow text--center">
-        <span class="value value--xsmall">{{ co2_grams }}g</span>
-        <span class="label label--small label--underline">CO2</span>
+<div class="layout layout--col layout--stretch-x">
+  <div class="flex flex--col flex--between stretch-x" style="height:100%;padding:0 6px;box-sizing:border-box">
+    <div class="flex flex--row flex--between stretch-x">
+      <div class="flex flex--col" style="align-items:flex-start;gap:2px">
+        <span class="value value--large value--tnums">{{ balance_value }}</span>
+        <span class="label label--small">{{ balance_caption }}</span>
       </div>
-      <div class="grow text--center">
-        <span class="value value--xxsmall">{{ total_requests }}</span>
-        <span class="label label--small label--underline">Requests</span>
-      </div>
-      <div class="grow text--center">
-        <span class="value value--xxsmall">{{ total_tokens }}</span>
-        <span class="label label--small label--underline">Tokens</span>
+      <div class="flex flex--col" style="align-items:flex-end;gap:2px">
+        <span class="value value--large value--tnums" style="white-space:nowrap">{{ today }}</span>
+        <span class="label label--small">CO2 today</span>
       </div>
     </div>
-
-    <!-- Carbon debt -->
-    <div class="stretch-x">
-      <div class="flex flex--between flex--bottom stretch-x">
-        <span class="label label--small">Debt</span>
-        <span class="value value--xxsmall">{{ neutralized_pct }}%</span>
-      </div>
-      <div class="progress-bar progress-bar--xsmall stretch-x">
-        <div class="track">
-          {% if is_surplus %}
-          <div class="fill" style="width:100%;"></div>
-          {% elsif is_net_zero %}
-          <div class="fill" style="width:100%;"></div>
-          {% else %}
-          <div class="fill" style="width:{{ neutralized_pct }}%;"></div>
-          {% endif %}
+    <div class="flex flex--row stretch-x" style="height:82px;gap:4px;align-items:stretch">
+      {% for day in days %}
+      <div class="flex flex--col" style="flex:1;min-width:0;align-items:stretch;gap:3px">
+        <div style="flex:1;display:flex;align-items:flex-end">
+          <div class="{% if forloop.last %}bg--black{% else %}bg--gray-50{% endif %}" style="width:100%;height:{{ day.h }}%;border-radius:3px 3px 0 0"></div>
         </div>
+        <span class="label label--small" style="display:block;width:100%;text-align:center">{{ day.d }}</span>
       </div>
+      {% endfor %}
     </div>
-
   </div>
 </div>
 <div class="title_bar">
+  <svg viewBox="10 9 44 46" width="22" height="22" style="flex:none"><path d="M52 11C28 10 12 20 12 37C12 47 19 53 28 53C46 53 54 36 52 11Z" fill="#000"/><path d="M37 17L21 36H31L26 49L43 29H33Z" fill="#fff"/></svg>
   <span class="title">Carbon Proxy</span>
+  <span class="instance">{{ updated }}</span>
 </div>
