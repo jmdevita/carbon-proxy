@@ -14,7 +14,7 @@ from api import offsets, trmnl
 from config import settings
 from core.proxy import _extract_tokens, _merge_stream_usage
 from energy import carbon
-from energy.power import PowerMonitor, _lookup_cpu_tdp
+from energy.power import PowerMonitor, PowerSample, _lookup_cpu_tdp
 
 
 # --- token extraction -------------------------------------------------------
@@ -483,3 +483,32 @@ def test_dashboard_endpoints(fresh_db):
     assert client.get("/carbon/history").json()[-1]["emitted_grams"] == 1.5
     summary = client.get("/carbon/summary").json()
     assert (summary["total_cached_tokens"], summary["avg_duration_ms"]) == (30, 2000)
+
+
+def test_live_power_is_the_average_of_recent_samples():
+    monitor = PowerMonitor()
+    assert monitor.get_current_power()["total_watts"] == 0
+    size = monitor._recent.maxlen
+    for watts in [500.0] * 3 + [20.0, 40.0] * size:  # the first ones drop out
+        monitor._recent.append(PowerSample(timestamp=0.0, cpu_watts=watts, gpu_watts=10.0))
+    live = monitor.get_current_power()
+    assert (live["cpu_watts"], live["gpu_watts"], live["total_watts"]) == (30.0, 10.0, 40.0)
+
+
+def test_only_dashboard_paths_are_compressed():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from main import DashboardGZip
+
+    app = FastAPI()
+
+    @app.get("/{path:path}")
+    async def big(path: str):
+        return {"data": "x" * 5000}
+
+    app.add_middleware(DashboardGZip)
+    client = TestClient(app)
+    encoding = lambda path: client.get(path).headers.get("content-encoding")
+    assert encoding("/carbon/daily") == "gzip"
+    assert encoding("/static/dashboard.js") == "gzip"
+    assert encoding("/v1/chat/completions") is None

@@ -13,6 +13,7 @@ logger = logging.getLogger("carbon-proxy")
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from config import settings, kv_is_configured
 from core.proxy import router as proxy_router, init_client, close_client
@@ -58,6 +59,24 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Carbon Proxy", lifespan=lifespan)
+
+
+class DashboardGZip:
+    """Compress the dashboard and its data only. Proxied LLM responses go
+    straight through, so streaming is never buffered or wrapped."""
+
+    PATHS = ("/carbon/", "/static/", "/dashboard")
+
+    def __init__(self, app):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=1000, compresslevel=5)
+
+    async def __call__(self, scope, receive, send):
+        ours = scope["type"] == "http" and scope["path"].startswith(self.PATHS)
+        await (self.gzip if ours else self.app)(scope, receive, send)
+
+
+app.add_middleware(DashboardGZip)
 
 
 STATIC_DIR = Path(__file__).parent / "static"

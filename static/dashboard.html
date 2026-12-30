@@ -10,7 +10,8 @@
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <!-- Exact version with integrity hash: this page holds the management key
      in localStorage, so a changed CDN file must fail to load, not run. -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js" integrity="sha384-Emf5ZVIUiarAdhkgtqK+5/Z5qIvM6QoVrS+qAVtfyZVuD5lIHrac0me485+Antp0" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js" integrity="sha384-Emf5ZVIUiarAdhkgtqK+5/Z5qIvM6QoVrS+qAVtfyZVuD5lIHrac0me485+Antp0" crossorigin="anonymous"></script>
+<script defer src="/static/dashboard.js"></script>
 <link rel="stylesheet" href="/static/dashboard.css">
 </head>
 <body>
@@ -42,7 +43,7 @@
         <div class="big"><span data-watts>--</span><small>W</small></div>
         <div class="small muted right"><div data-cpu></div><div data-gpu></div></div>
       </div>
-      <svg class="power-line" data-power-line viewBox="0 0 200 52" preserveAspectRatio="none" role="img" aria-label="Power over the last few minutes"></svg>
+      <svg class="power-line" data-power-line viewBox="0 0 200 52" preserveAspectRatio="none" role="img" aria-label="Power over the last three minutes"></svg>
       <div class="small muted" data-power-note hidden></div>
     </div>
     <div class="side-balance">
@@ -287,6 +288,5 @@
   <div class="row"><span class="small muted">Works everywhere within about a minute.</span><button class="btn" type="button" data-action="close-dialog">Done</button></div>
 </dialog>
 
-<script src="/static/dashboard.js"></script>
 </body>
 </html>

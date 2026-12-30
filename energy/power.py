@@ -7,6 +7,7 @@ import time
 import uuid
 import threading
 import logging
+from collections import deque
 from dataclasses import dataclass
 
 from config import settings
@@ -231,7 +232,8 @@ class EnergyResult:
 
 class PowerMonitor:
     def __init__(self):
-        self._latest: PowerSample | None = None
+        # The last second of samples; the live display shows their average.
+        self._recent: deque[PowerSample] = deque(maxlen=max(1, settings.power_sample_hz))
         self._active_requests: dict[str, ActiveRequest] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -680,7 +682,7 @@ class PowerMonitor:
             dt = interval if last_ts is None else sample.timestamp - last_ts
             last_ts = sample.timestamp
             with self._lock:
-                self._latest = sample
+                self._recent.append(sample)
                 # Split this sample's energy evenly across in-flight requests.
                 if self._active_requests:
                     share = sample.total_watts * dt / len(self._active_requests)
@@ -733,12 +735,15 @@ class PowerMonitor:
 
     def get_current_power(self) -> dict:
         with self._lock:
-            latest = self._latest
+            recent = list(self._recent)
             active = len(self._active_requests)
+        n = len(recent) or 1
+        cpu_watts = sum(s.cpu_watts for s in recent) / n
+        gpu_watts = sum(s.gpu_watts for s in recent) / n
         return {
-            "cpu_watts": round(latest.cpu_watts, 2) if latest else 0,
-            "gpu_watts": round(latest.gpu_watts, 2) if latest else 0,
-            "total_watts": round(latest.total_watts, 2) if latest else 0,
+            "cpu_watts": round(cpu_watts, 2),
+            "gpu_watts": round(gpu_watts, 2),
+            "total_watts": round(sum(s.total_watts for s in recent) / n, 2),
             "power_source": self._power_source,
             "cpu_method": self._cpu_method or "none",
             "gpu_method": self._gpu_method or "none",

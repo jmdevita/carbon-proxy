@@ -2,9 +2,11 @@
 // Each page fetches only what it shows; live power and the balance are shared.
 
 // -- Settings --
-const LIVE_MS = 3000;
+const LIVE_MS = 1000;
 const DATA_MS = 30000;
-const POWER_POINTS = 120;          // 6 minutes at LIVE_MS
+const FULL_RELOAD_MS = 3600000;     // see loadDaily
+const POWER_SPAN_MS = 180000;      // time across the live graph
+const FRAME_MS = 33;
 const PAGE_SIZE = 50;
 const HEATMAP_WEEKS = 53;
 const WEEKLY_AFTER_DAYS = 92;      // longer periods are drawn as weekly bars
@@ -43,7 +45,7 @@ const COMPARISONS = [
 // -- State --
 const state = {
   view: '', range: 'today', source: '', model: '', page: 0, metric: 'co2', daily: 'chart',
-  sources: [], keyless: new Set(), colors: new Map(), models: [], year: [], today: null, history: [], balance: null, auto: null,
+  sources: [], keyless: new Set(), colors: new Map(), models: [], rows: [], rowsAt: 0, today: null, history: [], balance: null, auto: null,
   keys: [], keyDetail: null, keyId: null, keyScope: 'active', keyPage: 0, newKeyId: null, renaming: false, tick: 0,
 };
 const power = [];
@@ -214,7 +216,7 @@ async function copyText(text, button, from) {
 function assignColors() {
   const since = shiftDay(todayKey(), -90);
   const totals = {};
-  state.year.filter((r) => r.date >= since).forEach((r) => { totals[r.source] = (totals[r.source] || 0) + r.co2_kg; });
+  state.rows.filter((r) => r.date >= since).forEach((r) => { totals[r.source] = (totals[r.source] || 0) + r.co2_kg; });
   const top = Object.keys(totals).sort((a, b) => totals[b] - totals[a]).slice(0, SOURCE_COLORS.length);
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('sourceColors')) || {}; } catch (e) { /* start over */ }
@@ -341,14 +343,14 @@ function kpis(id, items) {
   $(id).innerHTML = items.map(([label, value, unit, note]) => `<div class="kpi"><div class="label">${esc(label)}</div>
     <div class="value" title="${esc(value)}">${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ''}</div><div class="note">${esc(note)}</div></div>`).join('');
 }
-function barList(id, items, limit = 4) {
+function barList(id, items, metric, limit = 4) {
   items = items.filter((i) => i.value > 0).sort((a, b) => b.value - a.value);
   if (items.length > limit + 1) {
     const rest = items.slice(limit);
     items = [...items.slice(0, limit), { name: `${rest.length} more`, value: rest.reduce((n, i) => n + i.value, 0), color: items[0].color && OTHER_COLOR }];
   }
   const max = Math.max(...items.map((i) => i.value), 0);
-  $(id).innerHTML = items.length ? items.map((i) => `<div><div class="name">${i.color ? dot(i.color) : ''}<span title="${esc(i.name)}">${esc(i.name)}${i.tag || ''}</span><span>${mass(i.value)}</span></div>
+  $(id).innerHTML = items.length ? items.map((i) => `<div><div class="name">${i.color ? dot(i.color) : ''}<span title="${esc(i.name)}">${esc(i.name)}${i.tag || ''}</span><span>${metric.text(i.value)}</span></div>
     <div class="track"><i style="width:${(i.value / max) * 100}%;background:${i.color || OTHER_COLOR}"></i></div></div>`).join('') : '<div class="muted">No requests in this period</div>';
 }
 const REQUEST_COLUMNS = '<tr><th>Time</th><th>Source</th><th class="wide">Model</th><th class="num wide">In</th><th class="num wide">Cached</th><th class="num wide">Out</th><th class="num wide">Duration</th><th class="num wide">Energy</th><th class="num">CO2</th></tr>';
@@ -361,13 +363,16 @@ function requestRows(rows) {
 }
 
 // -- Sidebar --
+let liveBusy = false;
 async function loadLive() {
-  if (document.hidden) return;
+  if (document.hidden || liveBusy) return;
+  liveBusy = true;
   let live;
-  try { live = await getJson('live'); } catch (e) { return; }
-  power.push(live.total_watts || 0);
-  if (power.length > POWER_POINTS) power.shift();
-  put('watts', Math.round(live.total_watts || 0));
+  try { live = await getJson('live'); } catch (e) { return; } finally { liveBusy = false; }
+  const now = performance.now();
+  power.push({ t: now, w: live.total_watts || 0 });
+  // Keep one point beyond the left edge, so the line does not end early.
+  while (power.length > 2 && power[1].t < now - POWER_SPAN_MS - 2 * LIVE_MS) power.shift();
   put('cpu', `CPU ${Math.round(live.cpu_watts || 0)} W`);
   // An integrated GPU's power is part of the CPU package reading, not separate.
   put('gpu', live.gpu_method === 'in_cpu_package' ? 'includes GPU' : `GPU ${Math.round(live.gpu_watts || 0)} W`);
@@ -378,12 +383,52 @@ async function loadLive() {
   const estimated = /tdp|estimat|none/i.test(`${live.power_source} ${live.cpu_method}`);
   all('[data-power-note]').forEach((el) => { el.hidden = !estimated; el.textContent = 'Estimated from chip specs'; });
   all('[data-power-card]').forEach((el) => { el.title = `Source: ${live.power_source} (CPU ${live.cpu_method}, GPU ${live.gpu_method})`; });
-  const max = Math.max(...power, 10) * 1.1;
-  const pts = power.map((w, i) => `${(200 - (power.length - 1 - i) * (200 / (POWER_POINTS - 1))).toFixed(1)},${(51 - (w / max) * 48).toFixed(1)}`);
-  const x0 = pts[0].split(',')[0];
+  if (calm.matches) drawPower(now);
+}
+
+// The graph slides with time instead of jumping at each reading. It runs a
+// little behind, so the next reading is usually there before it is needed.
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const shown = { watts: null, max: null, at: 0 };
+function animatePower(now) {
+  requestAnimationFrame(animatePower);
+  if (!calm.matches && now - shown.at >= FRAME_MS) drawPower(now);
+}
+function drawPower(now) {
+  if (!power.length) return;
+  const last = power[power.length - 1];
+  const max = Math.max(...power.map((p) => p.w), 10) * 1.1;
+  // Ease the number and the scale towards their targets, at any frame rate.
+  const ease = shown.watts === null || calm.matches ? 1 : 1 - Math.exp(-(now - shown.at) / 350);
+  shown.watts = shown.watts === null ? last.w : shown.watts + (last.w - shown.watts) * ease;
+  shown.max = shown.max === null ? max : shown.max + (max - shown.max) * ease;
+  shown.at = now;
+  put('watts', Math.round(shown.watts));
+
+  const edge = calm.matches ? last.t : now - 1.5 * LIVE_MS;
+  const points = power.map((p) => [200 - ((edge - p.t) / POWER_SPAN_MS) * 200, 51 - (p.w / shown.max) * 48]);
+  // A late reading: hold the last value rather than leave a gap.
+  if (last.t < edge) points.push([200, points[points.length - 1][1]]);
+  const line = smoothPath(points);
   all('[data-power-line]').forEach((el) => {
-    el.innerHTML = `<polygon points="${x0},52 ${pts.join(' ')} 200,52"/><polyline points="${pts.join(' ')}"/>`;
+    if (!el.firstChild) el.innerHTML = '<path class="area"/><path class="line"/>';
+    el.firstChild.setAttribute('d', `${line}V52H${points[0][0].toFixed(2)}Z`);
+    el.lastChild.setAttribute('d', line);
   });
+}
+// A curve through every point that never swings past a reading.
+function smoothPath(p) {
+  const slope = p.slice(1).map((q, i) => (q[1] - p[i][1]) / ((q[0] - p[i][0]) || 1));
+  const tangent = p.map((_, i) => {
+    const a = slope[i - 1]; const b = slope[i];
+    return a === undefined || b === undefined || a * b <= 0 ? 0 : (2 * a * b) / (a + b);
+  });
+  return p.slice(1).reduce((d, [x, y], i) => {
+    const [x0, y0] = p[i];
+    const third = (x - x0) / 3;
+    const c = [x0 + third, y0 + tangent[i] * third, x - third, y - tangent[i + 1] * third, x, y];
+    return `${d}C${c.map((v) => v.toFixed(2)).join(' ')}`;
+  }, `M${p[0][0].toFixed(2)} ${p[0][1].toFixed(2)}`);
 }
 
 function renderBalance() {
@@ -425,24 +470,49 @@ function fillSelect(el, none, groups, current) {
 }
 
 // -- Loading --
+// Fills state.rows: totals per day and source, for all time. Past days do not
+// change, so after the first load only yesterday and today are fetched. A full
+// reload each hour picks up what does change them: a key renamed elsewhere.
+let dailyLoad = null;                // shared by loads that overlap
+function loadDaily() {
+  dailyLoad = dailyLoad || fetchDaily().finally(() => { dailyLoad = null; });
+  return dailyLoad;
+}
+async function fetchDaily() {
+  const full = !state.rows.length || Date.now() - state.rowsAt > FULL_RELOAD_MS;
+  if (full) {
+    const at = Date.now();
+    state.rows = await getJson('daily');
+    state.rowsAt = at;
+    return;
+  }
+  // Three days back covers all of yesterday in any timezone.
+  const fresh = await getJson('daily', { since: new Date(Date.now() - 3 * 86400000).toISOString() });
+  const from = shiftDay(todayKey(), -1);
+  state.rows = [...state.rows.filter((r) => r.date < from), ...fresh.filter((r) => r.date >= from)];
+}
+
 // Only the newest load may draw: a slow answer for old filters is dropped.
 let loadId = 0;
+let redraw = () => {};               // draws the page again from loaded data
 async function load() {
   const id = ++loadId;
   const view = state.view;
   try {
-    const [balance, auto, today, sources, keyless, year] = await Promise.all([
+    const [balance, auto, today, sources, keyless] = await Promise.all([
       getJson('balance'), getJson('auto_offset'), getJson('today', { source: state.source }), getJson('sources'), getJson('sources/keyless'),
-      getJson('daily', { since: new Date(Date.now() - (HEATMAP_WEEKS * 7 + 2) * 86400000).toISOString() }),
+      loadDaily(),
     ]);
     if (id !== loadId) return;
-    Object.assign(state, { balance, auto, today, sources, keyless: new Set(keyless), year });
+    Object.assign(state, { balance, auto, today, sources, keyless: new Set(keyless) });
+    weekCache.clear();
     assignColors();
     renderBalance();
     const draw = await VIEWS[view].load();
     if (id !== loadId) return;
     fillFilters();
     draw();
+    redraw = draw;
     failures = 0;
   } catch (e) {
     console.error(e);
@@ -458,21 +528,19 @@ async function loadOverview() {
     if (!start || state.range === 'today') return null;
     // The same stretch of time, one period earlier.
     const back = (d) => { const p = new Date(d); p.setDate(p.getDate() - RANGE_DAYS[state.range]); return p; };
-    const first = state.year.reduce((m, r) => (r.date < m ? r.date : m), '9999');
+    const first = state.rows.reduce((m, r) => (r.date < m ? r.date : m), '9999');
     if (first > dayKey(back(start))) return null;
     return getJson('summary', { since: back(start).toISOString(), until: back(new Date()).toISOString(), source: state.source });
   };
-  const [summary, before, models, recent, everything] = await Promise.all([
+  const [summary, before, models, recent] = await Promise.all([
     getJson('summary', filters()), previous(), getJson('models', filters()), getJson('requests', filters({ limit: 6 })),
-    state.range === 'all' ? getJson('daily') : null,
   ]);
-  return () => drawOverview(summary, before, models, recent, everything);
+  return () => drawOverview(summary, before, models, recent);
 }
-function drawOverview(summary, before, models, recent, everything) {
+function drawOverview(summary, before, models, recent) {
   state.models = state.model ? state.models : models;
   const today = todayKey();
-  const mine = (rows) => (state.source ? rows.filter((r) => r.source === state.source) : rows);
-  const year = mine(state.year);
+  const rows = state.source ? state.rows.filter((r) => r.source === state.source) : state.rows;
   const usual = state.today.usual_by_now;
   const isToday = state.range === 'today';
   const grams = summary.total_co2_grams;
@@ -483,8 +551,8 @@ function drawOverview(summary, before, models, recent, everything) {
     const change = Math.round((grams / before.total_co2_grams - 1) * 100);
     note = change === 0 ? `same as the ${days} days before` : change > 300 ? `up from ${mass(before.total_co2_grams)}` : `${Math.abs(change)}% ${change > 0 ? 'more' : 'less'} than before`;
   }
-  const weekGrams = year.filter((r) => r.date > shiftDay(today, -7)).reduce((n, r) => n + r.co2_kg * 1000, 0);
-  const requestsToday = year.filter((r) => r.date === today).reduce((n, r) => n + r.requests, 0);
+  const weekGrams = rows.filter((r) => r.date > shiftDay(today, -7)).reduce((n, r) => n + r.co2_kg * 1000, 0);
+  const requestsToday = rows.filter((r) => r.date === today).reduce((n, r) => n + r.requests, 0);
   const inOut = summary.total_tokens ? Math.round((summary.total_tokens_in / summary.total_tokens) * 100) : null;
   kpis('ovKpis', [
     ['Today', ...massParts(state.today.co2_grams), usual == null ? '' : `usually ${mass(usual)} by now`],
@@ -498,22 +566,21 @@ function drawOverview(summary, before, models, recent, everything) {
   // Daily chart. "Today" alone would be a single bar, so it gets the week.
   const metric = METRICS[state.metric];
   const heat = state.daily === 'heatmap';
-  const rows = everything ? mine(everything) : year;
-  const first = everything ? rows.reduce((m, r) => (r.date && r.date < m ? r.date : m), today) : shiftDay(today, -((days === 1 ? 7 : days) - 1));
+  const first = state.range === 'all' ? rows.reduce((m, r) => (r.date && r.date < m ? r.date : m), today) : shiftDay(today, -((days === 1 ? 7 : days) - 1));
   const list = dayList(first, today);
   const weekly = list.length > WEEKLY_AFTER_DAYS;
   $('dailyTitle').textContent = heat ? `${metric.name}, past year` : `${metric.name} per ${weekly ? 'week' : 'day'}${isToday ? ', last 7 days' : ''}`;
   $('dailyBox').hidden = heat;
   $('heatBox').hidden = !heat;
   $('dailyLegend').hidden = heat;
-  if (heat) renderHeatmap(year, metric);
+  if (heat) renderHeatmap(rows, metric);
   else legend('dailyLegend', stackedBars('dailyChart', list, rows, metric, { weekly }));
 
   const from = isToday ? today : first;
   const bySource = {};
-  rows.filter((r) => r.date >= from).forEach((r) => { bySource[r.source] = (bySource[r.source] || 0) + r.co2_kg * 1000; });
-  barList('bySource', Object.entries(bySource).map(([name, value]) => ({ name, value, color: colorOf(name), tag: noKeyTag(name) })));
-  barList('byModel', models.map((m) => ({ name: m.model || 'Unknown', value: m.co2_grams })), 3);
+  rows.filter((r) => r.date >= from).forEach((r) => { bySource[r.source] = (bySource[r.source] || 0) + metric.of(r); });
+  barList('bySource', Object.entries(bySource).map(([name, value]) => ({ name, value, color: colorOf(name), tag: noKeyTag(name) })), metric);
+  barList('byModel', models.map((m) => ({ name: m.model || 'Unknown', value: metric.of({ ...m, co2_kg: m.co2_grams / 1000 }) })), metric, 3);
 
   const fits = COMPARISONS.filter(([k]) => { const v = (summary.equivalents || {})[k]; return v >= 1 && v < 100000; });
   if (fits.length) {
@@ -752,10 +819,15 @@ async function fetchKeyDetail(id) {
   return r && r.ok ? { id, ...r.data } : null;
 }
 // The last 7 days of one source, whole days, zero-filled.
+const weekCache = new Map();
 function weekOf(source) {
+  if (!weekCache.has(source)) weekCache.set(source, sumWeek(source));
+  return weekCache.get(source);
+}
+function sumWeek(source) {
   const days = dayList(shiftDay(todayKey(), -6), todayKey()).map((date) => ({ date, grams: 0 }));
   const total = { days, requests: 0, tokens: 0, kwh: 0, grams: 0 };
-  state.year.forEach((r) => {
+  state.rows.forEach((r) => {
     const day = r.source === source && days.find((d) => d.date === r.date);
     if (!day) return;
     day.grams += r.co2_kg * 1000;
@@ -815,7 +887,7 @@ function drawKeys() {
 
   if (state.keyScope !== 'active') return;
   const today = todayKey();
-  legend('keyLegend', stackedBars('keyChart', dayList(shiftDay(today, -13), today), state.year.filter((r) => labels.has(r.source)), METRICS.co2));
+  legend('keyLegend', stackedBars('keyChart', dayList(shiftDay(today, -13), today), state.rows.filter((r) => labels.has(r.source)), METRICS.co2));
 }
 function drawKeyDetail() {
   const k = state.keys.find((x) => x.id === state.keyId);
@@ -877,7 +949,11 @@ function renameKey() {
     if (save && label && label !== k.label) {
       const r = await admin(`api_keys/${k.id}`, 'PATCH', { label });
       if (r && !r.ok) toast(r.error, true);
-      if (r && r.ok) toast(`Renamed to ${label}`);
+      if (r && r.ok) {
+        toast(`Renamed to ${label}`);
+        await Promise.resolve(dailyLoad).catch(() => {});   // it may still read the old name
+        state.rowsAt = 0;                        // past days carry the old name
+      }
     }
     state.renaming = false;
     drawKeyDetail();
@@ -1015,6 +1091,7 @@ function showView() {
     if (a.getAttribute('href') === `#${name}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   document.title = `${VIEWS[name].title} - Carbon Proxy`;
+  redraw = () => {};
   scrollTo(0, 0);
   load();
 }
@@ -1045,7 +1122,7 @@ document.addEventListener('click', (e) => {
   const d = el.dataset;
   if (d.action) ACTIONS[d.action](el);
   else if (d.range) { state.range = d.range; state.page = 0; localStorage.setItem('range', d.range); showControls(); load(); }
-  else if (d.view) { state.daily = d.view; localStorage.setItem('dailyView', d.view); showControls(); load(); }
+  else if (d.view) { state.daily = d.view; localStorage.setItem('dailyView', d.view); showControls(); redraw(); }
   else if (d.kg) setAmount(d.kg);
   else if (d.snippet) drawSnippet(d.snippet);
   else if (d.source) { state.source = d.source; state.model = ''; state.page = 0; location.hash = 'requests'; }
@@ -1054,7 +1131,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('change', (e) => {
   const el = e.target;
   if (el.dataset.filter) { state[el.dataset.filter] = el.value; state.page = 0; fillFilters(); load(); }
-  else if (el.id === 'dailyMetric') { state.metric = el.value; localStorage.setItem('heatmapMetric', el.value); load(); }
+  else if (el.id === 'dailyMetric') { state.metric = el.value; localStorage.setItem('heatmapMetric', el.value); redraw(); }
   else if (el.id === 'keyScope') location.hash = el.value === 'active' ? 'keys' : `keys/${el.value}`;
 });
 $('keySearch').addEventListener('input', () => { state.keyPage = 0; browseKeys(); });
@@ -1075,4 +1152,5 @@ showControls();
 showView();
 loadLive();
 setInterval(loadLive, LIVE_MS);
+requestAnimationFrame(animatePower);
 setInterval(() => { if (!document.hidden) { state.tick += 1; load(); } }, DATA_MS);
